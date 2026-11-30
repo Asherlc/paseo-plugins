@@ -113,8 +113,16 @@ const historyLimit = 300;
 type Dependencies = {
   getPresets(): Promise<Preset[]>;
   getPaseo(): PaseoApi | undefined;
+  setBackendMode?(agentId: string, mode: string): Promise<void>;
   usage?: UsageStore;
 };
+
+async function setBackendMode(agentId: string, mode: string) {
+  // The plugin SDK can read the backend agent, but mode changes use the Paseo CLI.
+  const home = process.env.PASEO_HOME;
+  const args = ["agent", "mode", ...(home ? ["--home", home] : []), agentId, "--", mode];
+  await execCommand(process.env.PASEO_CLI || "paseo", args, { timeout: 10_000 });
+}
 
 async function profileConfig(config: ProviderSessionConfig, dependencies: Dependencies) {
   const model = config.model ?? defaultModel.id;
@@ -266,6 +274,11 @@ type Turn = {
   stop: AbortController;
   done: Promise<void>;
   attemptId?: string;
+  activeBackend?: {
+    controls: BackendControls;
+    applyMode(mode: string): Promise<void>;
+    modeChange?: Promise<void>;
+  };
   billing?: { id: string; resolve(allowed: boolean): void };
   receipt: Omit<Receipt, "state">;
   previousLimits?: unknown;
@@ -351,7 +364,29 @@ class Session {
   }
 
   async configure(changes: ProviderConfigChanges) {
-    if (this.turn || this.configuring) throw new Error("Wait for the active Cheapskate operation to finish.");
+    if (this.configuring) throw new Error("Wait for the active Cheapskate operation to finish.");
+    if (this.turn) {
+      if (changes.mode === undefined || changes.model !== undefined || changes.thinkingOption !== undefined
+        || Object.keys(changes.providerOptions ?? {}).length || Object.keys(changes.settings ?? {}).length) {
+        throw new Error("Wait for the active Cheapskate operation to finish.");
+      }
+      const active = this.turn.activeBackend;
+      if (!active || this.turn.stop.signal.aborted) {
+        throw new Error("Cheapskate is between backend attempts. Try changing the mode when a backend is running.");
+      }
+      const mode = changes.mode ?? active.controls.defaultMode;
+      if (!mode || !active.controls.modes.some(({ id }) => id === mode)) {
+        throw new Error(`The current backend does not offer permission mode ${mode ?? "default"}.`);
+      }
+      this.configuring = true;
+      try {
+        active.modeChange = active.applyMode(mode);
+        await active.modeChange;
+      } finally {
+        this.configuring = false;
+      }
+      return;
+    }
     const paseo = this.requirePaseo();
     const backend = this.backend;
     if (!backend) throw new Error("Configure an available backend first.");
@@ -770,10 +805,34 @@ class Session {
           }),
         };
         const startedAt = Date.now();
+        const active: NonNullable<Turn["activeBackend"]> = {
+          controls: backend,
+          applyMode: async (mode) => {
+            await (this.dependencies.setBackendMode ?? setBackendMode)(agent.id, mode);
+            requested.mode = mode;
+            worker.config = requested;
+            // If this attempt fails, map the new mode from the backend that offered it.
+            source = backend;
+            intent.mode = mode;
+            intent.options = requested.options;
+            this.publishConfig();
+            if (backend.family === "codex") {
+              this.emit({ type: "session.notice", sessionId: this.id, notice: {
+                id: "codex-mode-next-turn", severity: "info",
+                title: "Codex applies the permission mode change on the next turn.",
+              } });
+            }
+          },
+        };
+        if (!signal.aborted) turn.activeBackend = active;
         const outcome = signal.aborted ? { state: "canceled" as const } : await runBackend({
           agent, isCursor: backend.id === "cursor" || backend.family === "cursor",
           sessionId: this.id, turnId: turn.id, attemptId, message: prompt, signal,
           emit: (event) => event.type === "timeline.item" ? this.record(event.item) : this.emit(event),
+        }).finally(async () => {
+          turn.activeBackend = undefined;
+          // Let any admitted change settle before refreshing or routing to another worker.
+          await active.modeChange?.catch(() => {});
         });
         if (outcome.state === "completed") {
           if (outcome.usage) this.recordUsage(backend, outcome.usage);
