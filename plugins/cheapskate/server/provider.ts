@@ -22,7 +22,8 @@ import { parseMessage, runBackend, type PaseoApi } from "./backend.ts";
 import { createCheckpoint, type Checkpoint } from "./checkpoint.ts";
 import { closestThinking, readControls, resolveBackendPermissions, type BackendControls, type Options } from "./controls.ts";
 import type { UsageStore } from "./usage.ts";
-import { canFallback, handoffPrompt, providerResetAt, startingBackend } from "./routing.ts";
+import { prepareHandoff, rememberHandoff } from "./handoff.ts";
+import { canFallback, providerResetAt, startingBackend } from "./routing.ts";
 
 export const ownerEnvKey = "CHEAPSKATE_OWNER_AGENT_ID";
 const baseModel = { id: defaultModel.id, label: defaultModel.name, isDefault: true };
@@ -221,6 +222,7 @@ export function createProvider(dependencies: Dependencies): ProviderRegistration
 
 type Turn = {
   id: string;
+  clientMessageId: string;
   stop: AbortController;
   done: Promise<void>;
   attemptId?: string;
@@ -366,7 +368,8 @@ class Session {
     const index = this.state.items.findIndex((previous) => previous.id === item.id);
     if (index < 0) this.state.items.push(item);
     else this.state.items[index] = item;
-    if (this.state.items.length > historyLimit) this.state.items.shift();
+    const evicted = this.state.items.length > historyLimit ? this.state.items.shift() : undefined;
+    if (evicted) this.state.handoff = rememberHandoff(this.state.handoff, evicted);
     this.emit({ type: "timeline.item", sessionId: this.id, item });
   }
 
@@ -386,7 +389,7 @@ class Session {
     this.emit({ type: "session.turn", sessionId: this.id, turnId, state: "started" });
 
     const turn: Turn = {
-      id: turnId, stop, done: Promise.resolve(),
+      id: turnId, clientMessageId: prompt.clientMessageId, stop, done: Promise.resolve(),
       receipt: { chain: this.models.find(({ id }) => id === this.modelId)?.label ?? this.modelId, steps: [], omitted: 0 },
     };
     this.turn = turn;
@@ -717,9 +720,14 @@ class Session {
         }
         const prompt = existing ? message : {
           ...message,
-          text: handoffPrompt(this.state.items.filter((item) => item.id !== `user:${turn.id}`), message.text),
+          text: await prepareHandoff({
+            timeline: ownerAgent.timeline, archive: this.state.handoff, recent: this.state.items,
+            current: turn.clientMessageId, latest: message.text, window: backend.contextWindowMaxTokens, signal,
+            attachmentTextBytes: message.attachments?.reduce((total, attachment) =>
+              total + (attachment.type === "text" ? Buffer.byteLength(attachment.text) : 0), 0),
+          }),
         };
-        const outcome = await runBackend({
+        const outcome = signal.aborted ? { state: "canceled" as const } : await runBackend({
           agent, isCursor: backend.id === "cursor" || backend.family === "cursor",
           sessionId: this.id, turnId: turn.id, attemptId, message: prompt, signal,
           emit: (event) => event.type === "timeline.item" ? this.record(event.item) : this.emit(event),
@@ -766,11 +774,15 @@ class Session {
         return "canceled";
       }
       const failureDetails = `${failure.message}\n${failure.diagnostic ?? ""}`;
-      if (/\bfailed\s+to\s+compile\s+structural_tag\s+grammar\b/i.test(failureDetails)
-        && /\binitial\s+lexer\s+configuration\s*\(grammar\)\s+(?:(?:is\s+)?too\s+(?:big|large)|exceeds?\s+(?:the\s+)?(?:size\s+)?limit)\b/i.test(failureDetails)) {
-        const summary = `${backend.label} exceeded its tool-call grammar limit.`;
-        step(turn, backend.label, "tool-grammar");
-        change = { reason: "tool-grammar", from: backend.label };
+      const compaction = (backend.id === "opencode" || backend.family === "opencode")
+        && /^Compaction summary reached the output token limit\.?$/i.test(failure.message.trim());
+      const grammar = /\bfailed\s+to\s+compile\s+structural_tag\s+grammar\b/i.test(failureDetails)
+        && /\binitial\s+lexer\s+configuration\s*\(grammar\)\s+(?:(?:is\s+)?too\s+(?:big|large)|exceeds?\s+(?:the\s+)?(?:size\s+)?limit)\b/i.test(failureDetails);
+      if (compaction || grammar) {
+        const reason = compaction ? "compaction" : "tool-grammar";
+        const summary = `${backend.label} ${compaction ? "could not finish compacting its conversation" : "exceeded its tool-call grammar limit"}.`;
+        step(turn, backend.label, reason);
+        change = { reason, from: backend.label };
         exhaustion = `No compatible backend remains. ${summary}`;
         if (index + 1 < chain.length) {
           this.record({

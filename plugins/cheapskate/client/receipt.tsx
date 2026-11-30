@@ -8,6 +8,7 @@ const stepLabels: Record<RouteStep["result"], string> = {
   answered: "Answered",
   limit: "Hit provider limit",
   "tool-grammar": "Exceeded tool-call grammar limit",
+  compaction: "Reached compaction output limit",
   failed: "Provider error",
   canceled: "Canceled",
   unavailable: "Backend controls unavailable",

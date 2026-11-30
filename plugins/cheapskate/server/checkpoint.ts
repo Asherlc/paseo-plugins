@@ -6,6 +6,7 @@ import type { ProviderTimelineItem, ProviderUsage } from "@getpaseo/plugin/serve
 
 import type { Options } from "./controls";
 import type { QuotaReset } from "./routing";
+import type { HandoffArchive } from "./handoff";
 
 export type WorkerState = {
   id: string;
@@ -16,6 +17,7 @@ export type WorkerState = {
 };
 export type Checkpoint = {
   items: ProviderTimelineItem[];
+  handoff?: HandoffArchive;
   worker?: WorkerState;
   lastSelection?: string;
   presetId?: string;
