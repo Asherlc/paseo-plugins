@@ -14,6 +14,7 @@ export type BackendControls = ModeCatalog & {
   modelId: string;
   label: string;
   selectable: boolean;
+  contextWindowMaxTokens?: number;
   defaultMode?: string;
   thinking: readonly ProviderThinkingOption[];
   defaultThinking?: string;
@@ -160,7 +161,7 @@ export async function readControls(
     ({ id, label, description, isDefault }));
   return {
     id, family, selection, modelId: model.id, label: `${provider?.label ?? id} · ${model.label}`,
-    selectable: model.isSelectable !== false, modes: modes ?? [],
+    selectable: model.isSelectable !== false, contextWindowMaxTokens: model.contextWindowMaxTokens, modes: modes ?? [],
     defaultMode: provider?.defaultModeId
       ?? (family === "opencode" && modes?.some(({ id }) => id === "build") ? "build" : undefined),
     thinking, defaultThinking: model.defaultThinkingOptionId,

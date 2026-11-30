@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { canFallback, handoffPrompt, providerResetAt, startingBackend } from "../server/routing.ts";
+import { prepareHandoff, rememberHandoff } from "../server/handoff.ts";
+import { canFallback, providerResetAt, startingBackend } from "../server/routing.ts";
 import { billingDecision, findPreset, preferences, primarySelection } from "../shared/settings.ts";
 
 test("quota and rate limits advance the chain", () => {
@@ -55,26 +56,109 @@ test("recovery uses explicit provider timing and otherwise keeps the active back
   assert.equal(startingBackend(chain, "c", limits, false, true, now), "a");
 });
 
-test("handoff includes the latest request and bounded context, excluding reasoning and tool payloads", () => {
+function handoffPrompt(recent: Parameters<typeof prepareHandoff>[0]["recent"], latest: string, window?: number) {
+  return prepareHandoff({ recent, latest, window, current: "current", signal: new AbortController().signal });
+}
+
+test("handoff includes the latest request and bounded context, excluding reasoning and tool payloads", async () => {
   const previous = [
     { type: "reasoning", text: "internal thinking" },
     { type: "user_message", text: "initial request" },
     { type: "assistant_message", text: "x".repeat(20_000) },
     { type: "tool_call", name: "Edit", status: "completed", text: "tool contents" },
   ];
-  const prompt = handoffPrompt(previous, "latest user request");
+  const prompt = await handoffPrompt(previous, "latest user request", 1000);
   assert.match(prompt, /initial request/);
   assert.match(prompt, /Tool activity: Edit \(completed\)/);
   assert.match(prompt, /latest user request$/);
   assert.doesNotMatch(prompt, /internal thinking|tool contents/);
   assert.ok(prompt.length < 3000);
-  assert.equal(handoffPrompt([], "plain prompt"), "plain prompt");
+  assert.equal(await handoffPrompt([], "plain prompt"), "plain prompt");
 });
 
-test("handoff redacts recognized credentials from historical text", () => {
+test("a fitting handoff retains older conversation and complete messages", async () => {
+  const prompt = await handoffPrompt([
+    { type: "user_message", text: "The opening requirement" },
+    ...Array.from({ length: 20 }, () => ({ type: "assistant_message", text: "Older progress" })),
+    { type: "assistant_message", text: "Complete detail: " + "a".repeat(3000) },
+  ], "Continue", 20_000);
+  assert.match(prompt, /The opening requirement/);
+  assert.ok(prompt.includes("Complete detail: " + "a".repeat(3000)));
+  assert.ok(prompt.endsWith("Continue"));
+});
+
+test("a large handoff keeps the opening requirement and recent detail within the destination budget", async () => {
+  const prompt = await handoffPrompt([
+    { type: "user_message", text: "Opening requirement: preserve the migration history" },
+    { type: "assistant_message", text: "Old detail: " + "🚀".repeat(2000) },
+    { type: "assistant_message", text: "Most recent progress and next step" },
+  ], "Continue", 1000);
+  assert.match(prompt, /Opening requirement: preserve the migration history/);
+  assert.match(prompt, /Most recent progress and next step/);
+  assert.match(prompt, /Some earlier conversation was omitted/);
+  assert.ok(Buffer.byteLength(prompt) <= 2250);
+});
+
+test("a large text attachment takes priority over handoff history", async () => {
+  const prompt = await prepareHandoff({
+    recent: [{ type: "user_message", text: "Older requirement" }],
+    current: "current", latest: "Review this attachment", attachmentTextBytes: 2200,
+    window: 1000, signal: new AbortController().signal,
+  });
+  assert.equal(prompt, "Review this attachment");
+});
+
+test("an oversized assistant update is excerpted even after a trailing tool entry", async () => {
+  const prompt = await handoffPrompt([
+    ...Array.from({ length: 30 }, () => ({ type: "user_message", text: "Older requirement ".repeat(30) })),
+    { type: "assistant_message", text: "Latest substantive progress: " + "🚀".repeat(2000) },
+    { type: "tool_call", name: "Status", status: "completed" },
+  ], "Continue", 1000);
+  assert.match(prompt, /Latest substantive progress/);
+  assert.match(prompt, /Tool activity: Status/);
+  assert.ok(Buffer.byteLength(prompt) <= 2250);
+});
+
+test("a handoff archive excludes the active request even if that request left the replay buffer", async () => {
+  let archive = rememberHandoff(undefined, { type: "user_message", text: "Opening requirement" });
+  archive = rememberHandoff(archive, { type: "user_message", text: "Repeat this text", clientMessageId: "earlier" });
+  archive = rememberHandoff(archive, { type: "user_message", text: "Repeat this text", clientMessageId: "current" });
+  const prompt = await prepareHandoff({
+    timeline: { refetch: async () => { throw new Error("Timeline unavailable"); } },
+    archive, recent: [], current: "current", latest: "Repeat this text", signal: new AbortController().signal,
+  });
+  assert.match(prompt, /Opening requirement/);
+  assert.equal(prompt.match(/Repeat this text/g)?.length, 2);
+});
+
+test("canceling a handoff releases a pending timeline read", async () => {
+  const stop = new AbortController();
+  const lookup = Promise.withResolvers<never>();
+  const result = prepareHandoff({
+    timeline: { refetch: () => lookup.promise },
+    recent: [{ type: "user_message", text: "Saved requirement" }],
+    current: "current", latest: "Continue", signal: stop.signal,
+  });
+  stop.abort();
+  const timeout = Symbol("timeout");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const prompt = await Promise.race([result, new Promise<typeof timeout>((resolve) => {
+      timer = setTimeout(() => resolve(timeout), 50);
+    })]);
+    assert.notEqual(prompt, timeout);
+    assert.match(String(prompt), /Saved requirement/);
+  } finally {
+    clearTimeout(timer);
+    lookup.reject(new Error("Timeline read ended"));
+    await result;
+  }
+});
+
+test("handoff redacts recognized credentials from historical text", async () => {
   const token = "ghp_" + "s".repeat(36);
   const key = "sk-proj-" + "x".repeat(48);
-  const prompt = handoffPrompt([
+  const prompt = await handoffPrompt([
     { type: "user_message", text: "Old GitHub token " + token },
     { type: "assistant_message", text: "Old OpenAI key " + key },
   ], "Continue with the previous task.");

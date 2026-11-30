@@ -36,7 +36,7 @@ On failover, Cheapskate uses the nearest available thinking level and a known eq
 
 ## What happens when a model fails
 
-Cheapskate switches on quota and rate-limit failures and when a backend rejects a request because its tool-call grammar is too large. You can opt in to switching on provider overload. Ordinary errors stop the turn and surface in the chat. Each backend is tried once in a turn. A successful backend handles subsequent turns until it fails or is removed from the chain. Settings changes take effect on the next turn.
+Cheapskate switches on quota and rate-limit failures, oversized tool-call grammars, and OpenCode’s compaction summary output limit. You can opt in to switching on provider overload. Ordinary errors stop the turn and surface in the chat. Each backend is tried once in a turn. A successful backend handles subsequent turns until it fails or is removed from the chain. Settings changes take effect on the next turn.
 
 If a failure includes an explicit retry delay or time with a timezone, Cheapskate records it for that backend in the chat and shows it in the routing details. It skips that backend until the reported time. Turn on **Return after quota reset** to try an earlier eligible backend on the first new message after its known reset. Cheapskate makes no background probes. A manual retry also honors a reported wait.
 
@@ -44,9 +44,9 @@ Set **Billing policy** per chain. **Ask before paid or unclassified** presents a
 
 Open a turn’s **Routing receipt** to see which backend answered, which were skipped and why, any reported reset time, and token and cost totals when Paseo makes them available for that turn.
 
-When Cheapskate starts a new backend mid-conversation, it passes along the latest message (including any attachments) and a bounded excerpt of recent user and assistant text and tool names. Cheapskate masks common access tokens and private-key blocks in historical text. The latest message and its attachments are forwarded normally. The backend starts its own native session in the same workspace and can inspect edits already made there. Credentials, billing, and tool approvals follow the configured backend. Provider-specific slash commands, steering, and rewind are outside the shared model interface.
+When Cheapskate starts a new backend mid-conversation, it forwards the latest message and attachments in full. It fits earlier user and assistant messages and tool activity into the destination model’s context budget. For long conversations, it keeps recent messages and uses shorter excerpts of older exchanges, prioritizing user requirements. Cheapskate estimates model input size from text and uses a conservative budget when the provider does not report a context window. Historical text has common access tokens and private-key blocks masked. The backend starts its own native session in the same workspace and can inspect edits already made there. Credentials, billing, and tool approvals follow the configured backend. Provider-specific slash commands, steering, and rewind are outside the shared model interface.
 
-Cheapskate saves up to 300 recent timeline items and the backing agent ID in `plugin-data/cheapskate` under the daemon's Paseo home. Chat excerpts can contain sensitive information. Configure only backends that may receive that context.
+Cheapskate saves up to 300 recent timeline items, a bounded archive of earlier handoff context, and the backing agent ID in `plugin-data/cheapskate` under the daemon's Paseo home. For older saved sessions, it can recover additional context from the Paseo timeline if that history is still available. Chat excerpts can contain sensitive information. Configure only backends that may receive that context.
 
 ## Usage totals
 

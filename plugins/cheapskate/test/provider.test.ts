@@ -7,6 +7,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { PROVIDER_PROTOCOL_VERSION, type ProviderEvent } from "@getpaseo/plugin/server/provider";
 import type { PaseoApi } from "../server/backend.ts";
+import { createCheckpoint } from "../server/checkpoint.ts";
 import { createProvider, ownerEnvKey } from "../server/provider.ts";
 import { createUsageStore } from "../server/usage.ts";
 import type { Receipt } from "../shared/receipt.ts";
@@ -64,9 +65,19 @@ test("a Cursor answer starting with the plan notice stays on Cursor", { timeout:
 test("the Cursor plan notice in reasoning alone stays on Cursor", { timeout: 5000 }, (t) =>
   assertCursorRouting(t, { lastChunk: null, fallsThrough: false }));
 
-async function assertCursorRouting(t: TestContext, { lastChunk, fallsThrough }: {
+test("a switch from Cursor uses older projected history and forwards the current request once", { timeout: 5000 }, (t) =>
+  assertCursorRouting(t, { lastChunk: "plan to continue", fallsThrough: true, history: "timeline" }));
+
+test("a switch retains a saved requirement evicted from the replay buffer", { timeout: 5000 }, (t) =>
+  assertCursorRouting(t, { lastChunk: "plan to continue", fallsThrough: true, history: "checkpoint" }));
+
+test("a new archive can recover earlier history from a legacy session", { timeout: 5000 }, (t) =>
+  assertCursorRouting(t, { lastChunk: "plan to continue", fallsThrough: true, history: "legacy" }));
+
+async function assertCursorRouting(t: TestContext, { lastChunk, fallsThrough, history }: {
   lastChunk: string | null;
   fallsThrough: boolean;
+  history?: "timeline" | "checkpoint" | "legacy";
 }) {
   const home = await mkdtemp(join(tmpdir(), "cheapskate-mapping-"));
   const previousHome = process.env.PASEO_HOME;
@@ -76,6 +87,16 @@ async function assertCursorRouting(t: TestContext, { lastChunk, fallsThrough }: 
     else process.env.PASEO_HOME = previousHome;
     await rm(home, { recursive: true, force: true });
   });
+  const checkpoint = createCheckpoint("owner-mapping");
+  if (history === "checkpoint" || history === "legacy") {
+    await checkpoint.write({ items: [
+      { type: "user_message", id: "original",
+        text: history === "legacy" ? "Keep the saved follow-up requirement" : "Keep the original requirement" },
+      ...Array.from({ length: 299 }, (_, index) => ({
+        type: "reasoning" as const, id: `previous-${index}`, text: "Earlier reasoning",
+      })),
+    ] });
+  }
   const sourceSelection = "cursor/default";
   const destSelection = "other_provider/dest-model";
   const models: Record<string, { id: string; label: string; modes: string[] }> = {
@@ -83,11 +104,22 @@ async function assertCursorRouting(t: TestContext, { lastChunk, fallsThrough }: 
     other_provider: { id: "dest-model", label: "Dest", modes: ["y"] },
   };
   const receipts: Receipt[] = [];
+  const sends: Array<{ text: string; attachments?: unknown }> = [];
   const owner = {
     agent: { workspaceId: "workspace", metadata: {} },
     refresh: async () => owner,
     setMetadata: async () => {},
-    timeline: { append: async ({ data }: { data: Receipt }) => { receipts.push(data); } },
+    timeline: {
+      append: async ({ data }: { data: Receipt }) => { receipts.push(data); },
+      ...((history === "timeline" || history === "legacy") && { refetch: async ({ direction }: { direction: string }) => ({
+        epoch: "epoch", hasOlder: direction === "tail", startCursor: { epoch: "epoch", seq: 2 },
+        entries: direction === "tail" ? [
+          ...Array.from({ length: 19 }, (_, index) => ({ seqStart: index + 2,
+            item: { type: "assistant_message", text: `Prior progress ${index}` } })),
+          { seqStart: 21, item: { type: "user_message", text: "Hello", clientMessageId: "message" } },
+        ] : [{ seqStart: 1, item: { type: "user_message", text: "Keep the original requirement" } }],
+      }) }),
+    },
   };
   const launches: { provider: string; modeId: string; options: unknown; toolPolicy: unknown }[] = [];
   const toolPolicy = { preapproved: [{ kind: "mcp" as const, server: "test", tool: "read" }] };
@@ -121,7 +153,8 @@ async function assertCursorRouting(t: TestContext, { lastChunk, fallsThrough }: 
             listener = callback;
             return Object.assign(() => {}, { ready: Promise.resolve() });
           } },
-          send: async () => {
+          send: async (text: string, { attachments }: { attachments?: unknown }) => {
+            sends.push({ text, attachments });
             listener({ event: { type: "turn_started", turnId: agentId } });
             const isCursor = config.provider === sourceSelection;
             if (isCursor) {
@@ -168,7 +201,8 @@ async function assertCursorRouting(t: TestContext, { lastChunk, fallsThrough }: 
       type: "session.prompt", sessionId: "session",
       prompt: {
         clientMessageId: "message", delivery: "auto",
-        input: { type: "message", content: [{ type: "text", text: "Hello" }] },
+        input: { type: "message", content: [{ type: "text", text: "Hello" },
+          ...(history ? [{ type: "text" as const, mimeType: "text/plain" as const, text: "note" }] : [])] },
       },
     });
     assert.equal((await finished.promise).state, "completed");
@@ -177,6 +211,17 @@ async function assertCursorRouting(t: TestContext, { lastChunk, fallsThrough }: 
       ...(fallsThrough ? [{ provider: destSelection, modeId: "y", options: { permission: "ask" }, toolPolicy }] : []),
     ], "the fallback uses the saved explicit mode, its own provider defaults, and the original tool policy");
     assert.deepEqual(receipts[0]?.steps.map(({ result }) => result), fallsThrough ? ["limit", "answered"] : ["answered"]);
+    if (history) {
+      assert.match(sends[1].text, /Keep the original requirement/);
+      assert.equal(sends[1].text.match(/Hello/g)?.length, 1);
+      assert.deepEqual(sends[1].attachments, [{ type: "text", mimeType: "text/plain", text: "note" }]);
+    }
+    if (history === "checkpoint") {
+      const persisted = await checkpoint.read();
+      assert.equal(persisted.items.some(({ id }) => id === "original"), false);
+      assert.equal(persisted.handoff?.entries[0].text, "Keep the original requirement");
+    }
+    if (history === "legacy") assert.match(sends[1].text, /Keep the saved follow-up requirement/);
     if (fallsThrough) assert.deepEqual(replies, ["Fallback answer"]);
     else assert.equal(replies.at(-1), lastChunk === null ? undefined : `\n\nUpgrade your ${lastChunk}`);
   } finally {
@@ -327,7 +372,7 @@ test("a turn recovers from a timed-out workspace OpenCode catalog", async (t) =>
   }
 });
 
-test("a provider tool-grammar rejection advances the chain without echoing the dump", async (t) => {
+test("grammar and compaction failures advance the chain without echoing the dump", async (t) => {
   const home = await mkdtemp(join(tmpdir(), "cheapskate-tool-grammar-"));
   const previousHome = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
@@ -337,15 +382,20 @@ test("a provider tool-grammar rejection advances the chain without echoing the d
     await rm(home, { recursive: true, force: true });
   });
 
-  for (const hasFallback of [true, false]) {
-    await t.test(hasFallback ? "continues the same turn" : "reports a concise error when exhausted", { timeout: 5000 }, async () => {
-      process.env.PASEO_HOME = join(home, String(hasFallback));
+  for (const scenario of ["grammar fallback", "grammar exhaustion", "compaction fallback"]) {
+    const hasFallback = scenario !== "grammar exhaustion";
+    const compaction = scenario === "compaction fallback";
+    const reason = compaction ? "compaction" : "tool-grammar";
+    const description = compaction ? "could not finish compacting its conversation" : "exceeded its tool-call grammar limit";
+    await t.test(scenario, { timeout: 5000 }, async () => {
+      process.env.PASEO_HOME = join(home, scenario);
       const usageStore = createUsageStore();
       const headline = "Upstream error from Recursive: Failed to compile structural_tag grammar:";
       const dump = '   1 | start: <[150010]> "device-picker_list_devices"';
       const models = [
         { provider: "opencode", id: "opencode/hy4-flash-free", label: "Hy4 Flash Free", failure: { error: "Rate limit exceeded" } },
-        { provider: "openrouter", id: "openrouter/free", label: "Free Models Router", failure: hasFallback
+        { provider: "openrouter", id: "openrouter/free", label: "Free Models Router", failure: compaction
+          ? { error: "Compaction summary reached the output token limit" } : hasFallback
           ? { error: `${headline} at 1(99197): initial lexer configuration (grammar) too big (limit for this grammar: 1000000)\n${dump}` }
           : { error: `${headline}\n${dump}`, diagnostic: "initial lexer configuration (grammar)\nis too large" } },
         { provider: "alt", id: "alt/free", label: "Another Free Model" },
@@ -441,17 +491,18 @@ test("a provider tool-grammar rejection advances the chain without echoing the d
         assert.deepEqual(attempts, chain);
         assert.equal(JSON.stringify(events).includes("device-picker_list_devices"), false, "tool grammar leaked into provider events");
         assert.deepEqual(receipts[0]?.steps.map(({ result }) => result),
-          hasFallback ? ["limit", "tool-grammar", "answered"] : ["limit", "tool-grammar"]);
+          hasFallback ? ["limit", reason, "answered"] : ["limit", reason]);
+        assert.equal(receipts[0]?.steps[1]?.resetAt, undefined);
         if (hasFallback) {
           assert.equal(outcome.error, undefined);
           assert.deepEqual(changes.at(-1), {
             "cheapskate.activeRoute": {
               selection: "alt/alt/free", label: "alt · Another Free Model",
-              change: { reason: "tool-grammar", from: "openrouter · Free Models Router" },
+              change: { reason, from: "openrouter · Free Models Router" },
             },
           });
           assert.ok(events.some((event) => event.type === "timeline.item" && event.item.type === "notification"
-            && event.item.message.includes("Free Models Router exceeded its tool-call grammar limit")));
+            && event.item.message.includes(`Free Models Router ${description}`)));
           assert.deepEqual(usageStore.summary().rows, [{
             providerId: "alt", modelId: "alt/free",
             inputTokens: 12, cachedInputTokens: 4, outputTokens: 7,
