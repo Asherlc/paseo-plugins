@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { PROVIDER_PROTOCOL_VERSION, type ProviderEvent } from "@getpaseo/plugin/server/provider";
 import type { PaseoApi } from "../server/backend.ts";
@@ -372,7 +372,7 @@ test("a turn recovers from a timed-out workspace OpenCode catalog", async (t) =>
   }
 });
 
-test("grammar and compaction failures advance the chain without echoing the dump", async (t) => {
+test("provider failures advance the chain only with eligible evidence", async (t) => {
   const home = await mkdtemp(join(tmpdir(), "cheapskate-tool-grammar-"));
   const previousHome = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
@@ -382,8 +382,10 @@ test("grammar and compaction failures advance the chain without echoing the dump
     await rm(home, { recursive: true, force: true });
   });
 
-  for (const scenario of ["grammar fallback", "grammar exhaustion", "compaction fallback"]) {
-    const hasFallback = scenario !== "grammar exhaustion";
+  for (const scenario of ["grammar fallback", "grammar exhaustion", "compaction fallback", "masked rate limit", "same-model rate limit", "stale rate limit"]) {
+    const masked = scenario.endsWith("rate limit");
+    const sameModel = scenario === "same-model rate limit";
+    const hasFallback = scenario !== "grammar exhaustion" && scenario !== "stale rate limit";
     const compaction = scenario === "compaction fallback";
     const reason = compaction ? "compaction" : "tool-grammar";
     const description = compaction ? "could not finish compacting its conversation" : "exceeded its tool-call grammar limit";
@@ -401,6 +403,7 @@ test("grammar and compaction failures advance the chain without echoing the dump
         { provider: "alt", id: "alt/free", label: "Another Free Model" },
       ];
       const chain = (hasFallback ? models : models.slice(0, 2)).map(({ provider, id }) => `${provider}/${id}`);
+      const route = masked ? [chain[0]!, "alt/alt/free"] : chain;
       const ownerId = `owner-${hasFallback}`;
       const attempts: string[] = [];
       const receipts: Receipt[] = [];
@@ -411,6 +414,21 @@ test("grammar and compaction failures advance the chain without echoing the dump
         setMetadata: async (metadata: unknown) => { changes.push(metadata); },
         timeline: { append: async ({ data }: { data: Receipt }) => { receipts.push(data); } },
       };
+      const sessionId = "ses_test";
+      const cliDir = masked ? await mkdtemp(join(home, "bin-")) : undefined;
+      if (cliDir && process.platform === "win32") {
+        await fs.writeFile(join(cliDir, "opencode.cmd"), [
+          "@echo off",
+          'if not "%*"=="session export ses_test --sanitize" exit /b 1',
+          'type "%CHEAPSKATE_TEST_EXPORT%"',
+        ].join("\r\n"));
+      } else if (cliDir) {
+        await fs.writeFile(join(cliDir, "opencode"), [
+          "#!/bin/sh",
+          '[ "$*" = "session export ses_test --sanitize" ] || exit 1',
+          'cat "$CHEAPSKATE_TEST_EXPORT"',
+        ].join("\n"), { mode: 0o700 });
+      }
       type BackendEvent = { event: {
         type: "turn_started" | "turn_completed" | "turn_failed"; turnId: string;
         error?: string; diagnostic?: string;
@@ -433,17 +451,37 @@ test("grammar and compaction failures advance the chain without echoing the dump
           agents: { create: async ({ agentId, config }: { agentId: string; config: { provider: string } }) => {
             const { provider } = config;
             attempts.push(provider);
-            const failure = models.find((entry) => `${entry.provider}/${entry.id}` === provider)?.failure;
+            const failure = masked && provider === chain[0]
+              ? { error: "Provider returned error", diagnostic: "Retry-After: 3600" }
+              : models.find((entry) => `${entry.provider}/${entry.id}` === provider)?.failure;
             let listener: (value: BackendEvent) => void;
             return {
               id: agentId,
-              refresh: async () => null,
+              runtimeInfo: {} as { sessionId?: string },
+              async refresh() {
+                this.runtimeInfo.sessionId = sessionId;
+                return { agent: this, project: null };
+              },
               timeline: { subscribe: (callback: typeof listener) => {
                 listener = callback;
                 return Object.assign(() => {}, { ready: Promise.resolve() });
               } },
               send: async () => {
                 listener({ event: { type: "turn_started", turnId: agentId } });
+                if (masked && provider === chain[0]) {
+                  const completed = hasFallback ? Date.now() : 1;
+                  await fs.writeFile(join(cliDir!, "export.json"), JSON.stringify({
+                    info: { id: sessionId },
+                    messages: [
+                      { type: "assistant", time: { completed },
+                        model: sameModel ? { providerID: "opencode", id: "hy4-flash-free" }
+                          : { providerID: "openrouter", id: "openrouter/free" },
+                        error: { type: "provider.rate-limit", status: 429, response: { body: dump } } },
+                      { type: "idle", outcome: "failed", time: { created: completed },
+                        error: { type: "provider.rate-limit", status: 429 } },
+                    ],
+                  }));
+                }
                 listener({ event: failure
                   ? { type: "turn_failed", turnId: agentId, ...failure }
                   : { type: "turn_completed", turnId: agentId,
@@ -457,8 +495,8 @@ test("grammar and compaction failures advance the chain without echoing the dump
         getPaseo: () => paseo,
         usage: usageStore,
         getPresets: async () => [{
-          id: "cheapskate", name: "Cheapskate", chain: chain.join("\n"), billing: "free-only",
-          costs: Object.fromEntries(chain.map((selection) => [selection, "free"])),
+          id: "cheapskate", name: "Cheapskate", chain: route.join("\n"), billing: "free-only",
+          costs: Object.fromEntries(route.map((selection) => [selection, "free"])),
           overload: false, autoReturn: false,
         }],
       });
@@ -474,7 +512,9 @@ test("grammar and compaction failures advance the chain without echoing the dump
         await connection.send({
           type: "session.open", requestId: "open", sessionId: "session", history: "skip",
           config: {
-            cwd: home, env: { [ownerEnvKey]: ownerId }, mcpServers: {}, model: "cheapskate",
+            cwd: home, env: { [ownerEnvKey]: ownerId, ...(cliDir && {
+              PATH: [cliDir, process.env.PATH].join(delimiter), CHEAPSKATE_TEST_EXPORT: join(cliDir, "export.json"),
+            }) }, mcpServers: {}, model: "cheapskate",
             mode: "build", persist: true, settings: {}, providerOptions: { auto_accept: true },
           },
         });
@@ -488,6 +528,23 @@ test("grammar and compaction failures advance the chain without echoing the dump
 
         const outcome = await finished.promise;
         assert.equal(outcome.state, hasFallback ? "completed" : "failed");
+        if (masked) {
+          assert.deepEqual(attempts, hasFallback ? route : route.slice(0, 1));
+          assert.deepEqual(receipts[0]?.steps.map(({ result }) => result), hasFallback ? ["limit", "answered"] : ["failed"]);
+          if (hasFallback) {
+            const label = sameModel ? "opencode · Hy4 Flash Free" : "openrouter/openrouter/free";
+            assert.equal(receipts[0]?.steps[0]?.label, label);
+            const resetAt = receipts[0]?.steps[0]?.resetAt;
+            if (sameModel) assert.ok(resetAt && resetAt > Date.now());
+            else assert.equal(resetAt, undefined);
+            assert.ok(events.some((event) => event.type === "timeline.item" && event.item.type === "notification"
+              && event.item.message.includes(label + " hit a provider limit")));
+          } else {
+            assert.match(outcome.error?.message ?? "", /Provider returned error/);
+          }
+          assert.equal(JSON.stringify(events).includes("device-picker_list_devices"), false);
+          return;
+        }
         assert.deepEqual(attempts, chain);
         assert.equal(JSON.stringify(events).includes("device-picker_list_devices"), false, "tool grammar leaked into provider events");
         assert.deepEqual(receipts[0]?.steps.map(({ result }) => result),

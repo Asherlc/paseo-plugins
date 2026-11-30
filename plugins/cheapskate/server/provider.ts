@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { execCommand } from "@getpaseo/plugin/server";
 import {
   PROVIDER_PROTOCOL_VERSION,
   negotiateProviderCapabilities,
@@ -27,6 +28,45 @@ import { canFallback, providerResetAt, startingBackend } from "./routing.ts";
 
 export const ownerEnvKey = "CHEAPSKATE_OWNER_AGENT_ID";
 const baseModel = { id: defaultModel.id, label: defaultModel.name, isDefault: true };
+
+async function readOpenCodeRateLimit(
+  sessionId: string | null | undefined, startedAt: number,
+  cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal,
+) {
+  if (signal.aborted || !sessionId || !/^ses_[a-zA-Z0-9_-]+$/.test(sessionId)) return;
+  try {
+    const { stdout } = await execCommand("opencode", ["session", "export", sessionId, "--sanitize"], {
+      cwd, env: { ...process.env, ...env }, signal, timeout: 3000, maxBuffer: 8 * 1024 * 1024,
+    });
+    if (signal.aborted) return;
+    const { info, messages } = JSON.parse(stdout) as {
+      info?: { id?: unknown };
+      messages?: {
+        type?: string; outcome?: string; time?: { completed?: number; created?: number };
+        error?: { type?: string; status?: number };
+        model?: { providerID?: string; id?: string };
+      }[];
+    };
+    if (info?.id !== sessionId || !Array.isArray(messages)) return;
+    const assistant = messages.findLast((message) => message?.type === "assistant");
+    const terminal = messages.at(-1);
+    const completed = assistant?.time?.completed;
+    const ended = terminal?.time?.created;
+    if (typeof completed !== "number" || !Number.isFinite(completed) || completed < startedAt
+      || typeof ended !== "number" || !Number.isFinite(ended) || ended < completed
+      || assistant?.error?.type !== "provider.rate-limit" || assistant.error.status !== 429
+      || terminal?.type !== "idle" || terminal.outcome !== "failed"
+      || terminal.error?.type !== assistant.error.type || terminal.error.status !== assistant.error.status) return;
+    const { providerID, id } = assistant.model ?? {};
+    const model = typeof providerID === "string" && /^[a-zA-Z0-9_-]{1,60}$/.test(providerID)
+      && typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,178}$/.test(id)
+      ? providerID + "/" + id : undefined;
+    return { model };
+  } catch {
+    // Export is best-effort. Keep the original failure if confirmation is unavailable.
+    return;
+  }
+}
 
 function nativeModel(model: ProviderModel, backend?: BackendControls): ProviderModel {
   if (!backend) return model;
@@ -662,6 +702,8 @@ class Session {
       }
 
       let failure: ProviderError;
+      let limitLabel = backend.label;
+      let rateLimitEvidence: Awaited<ReturnType<typeof readOpenCodeRateLimit>>;
       try {
         // The daemon and its plugins supply the new backend's own identity and thread storage.
         const {
@@ -727,6 +769,7 @@ class Session {
               total + (attachment.type === "text" ? Buffer.byteLength(attachment.text) : 0), 0),
           }),
         };
+        const startedAt = Date.now();
         const outcome = signal.aborted ? { state: "canceled" as const } : await runBackend({
           agent, isCursor: backend.id === "cursor" || backend.family === "cursor",
           sessionId: this.id, turnId: turn.id, attemptId, message: prompt, signal,
@@ -764,6 +807,20 @@ class Session {
           }
         }
         failure = outcome.state === "failed" ? outcome.error : { message: "Backend canceled the turn.", code: "canceled" };
+        if (outcome.state === "failed" && !signal.aborted
+          && (backend.id === "opencode" || backend.family === "opencode")
+          && failure.code === undefined && failure.message === "Provider returned error") {
+          const refreshed = await agent.refresh().catch(() => null);
+          rateLimitEvidence = await readOpenCodeRateLimit(
+            refreshed?.agent.runtimeInfo?.sessionId, startedAt, refreshed?.agent.cwd ?? this.config.cwd, env, signal,
+          );
+          if (rateLimitEvidence) {
+            failure = { ...failure, code: "429" };
+            if (rateLimitEvidence.model && rateLimitEvidence.model !== backend.modelId) {
+              limitLabel = rateLimitEvidence.model;
+            }
+          }
+        }
       } catch (error) {
         failure = toError(error);
       }
@@ -796,15 +853,17 @@ class Session {
         step(turn, backend.label, "failed");
         throw new Error(`${selection}: ${failure.message}`);
       }
-      const resetAt = providerResetAt(failure, Date.now());
+      const resetAt = !rateLimitEvidence || rateLimitEvidence.model === backend.modelId
+        ? providerResetAt(failure, Date.now()) : undefined;
       if (resetAt !== undefined) limits[selection] = { resetAt, label: backend.label.slice(0, 240) };
-      step(turn, backend.label, "limit", resetAt);
-      change = { reason: "limit", from: backend.label };
-      exhaustion = `No compatible backend remains after the provider limit: ${failure.message}`;
+      step(turn, limitLabel, "limit", resetAt);
+      change = { reason: "limit", from: limitLabel };
+      exhaustion = rateLimitEvidence ? `No compatible backend remains after ${limitLabel} hit a provider limit.`
+        : `No compatible backend remains after the provider limit: ${failure.message}`;
       if (index + 1 < chain.length) {
         this.record({
           type: "notification", id: `fallback:${turn.id}:${attemptId}`, level: "warning",
-          message: `${backend.label} hit a provider limit. Looking for the next compatible backend.`,
+          message: `${limitLabel} hit a provider limit. Looking for the next compatible backend.`,
         });
       }
     }
