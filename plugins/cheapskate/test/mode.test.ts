@@ -2,13 +2,19 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { PROVIDER_PROTOCOL_VERSION, type ProviderEvent } from "@getpaseo/plugin/server/provider";
 import type { PaseoApi } from "../server/backend.ts";
 import { createProvider, ownerEnvKey } from "../server/provider.ts";
 import { chainSettings } from "../shared/settings.ts";
 
-test("a live mode change keeps the turn running and carries the new mode into fallback", { timeout: 5000 }, async (t) => {
+test("a live mode change keeps the turn running and carries the new mode into fallback", { timeout: 5000 }, (t) =>
+  assertModeChanges(t, false));
+
+test("a rejected OpenCode mode change keeps the Cursor options for the next fallback", { timeout: 5000 }, (t) =>
+  assertModeChanges(t, true));
+
+async function assertModeChanges(t: TestContext, startsOnCursor: boolean) {
   const home = await mkdtemp(join(tmpdir(), "cheapskate-live-mode-"));
   const previousHome = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
@@ -32,6 +38,8 @@ test("a live mode change keeps the turn running and carries the new mode into fa
   const messages: string[] = [];
   let workerId: string;
   let nativeMode = "build";
+  let nativeOptions: Record<string, unknown> = {};
+  let failOptionChange = !startsOnCursor;
   let failModeChange = true;
   let archives = 0;
   let holdModeChange: PromiseWithResolvers<void> | undefined;
@@ -39,8 +47,13 @@ test("a live mode change keeps the turn running and carries the new mode into fa
   let turnStarted = Promise.withResolvers<(fail?: boolean) => void>();
   const backend = {
     get runtimeInfo() { return { modeId: nativeMode }; },
+    get options() { return nativeOptions; },
     refresh: async () => ({}),
     archive: async () => { archives++; },
+    async setOptions(patch: Record<string, unknown>) {
+      if (failOptionChange) throw new Error("Backend refused option change.");
+      nativeOptions = { ...nativeOptions, ...patch };
+    },
     timeline: {
       subscribe(callback: (event: BackendEvent) => void) {
         listener = callback;
@@ -51,7 +64,10 @@ test("a live mode change keeps the turn running and carries the new mode into fa
       messages.push(text);
       const turnId = String(messages.length);
       listener({ event: { type: "turn_started", turnId } });
-      if (launches.at(-1)?.provider === "local/backup") {
+      const provider = launches.at(-1)?.provider;
+      if (provider === "cursor/default") {
+        listener({ event: { type: "turn_failed", turnId, error: "Rate limited", code: "429" } });
+      } else if (provider === "opencode/backup") {
         listener({ event: { type: "turn_completed", turnId } });
       } else {
         turnStarted.resolve((fail) => listener({ event: fail
@@ -65,16 +81,26 @@ test("a live mode change keeps the turn running and carries the new mode into fa
     agents: { ref: (id: string) => id === ownerId ? owner : backend },
     config: { get: async () => ({ config: {} }) },
     providers: {
-      listModels: async () => ({ models: [{ id: "local", label: "Local" }, { id: "backup", label: "Backup" }] }),
-      listModes: async () => ({ modes: [{ id: "build", label: "Build" }, { id: "plan", label: "Plan" }] }),
-      listControls: async () => ({ options: {} }),
+      listModels: async () => ({ models: [
+        { id: "local", label: "Local" }, { id: "backup", label: "Backup" }, { id: "default", label: "Auto" },
+      ] }),
+      listModes: async (provider: string) => ({
+        modes: provider === "cursor" ? [{ id: "agent", label: "Agent" }]
+          : [{ id: "build", label: "Build" }, { id: "plan", label: "Plan" }],
+      }),
+      listControls: async () => ({
+        options: {}, controls: [{ type: "toggle", key: "auto_accept", label: "Auto-accept", defaultValue: false }],
+      }),
       snapshot: async () => ({ entries: [] }),
     },
     workspaces: { ref: () => ({ agents: {
-      async create({ agentId, config }: { agentId: string; config: { provider: string; modeId?: string } }) {
+      async create({ agentId, config }: { agentId: string; config: {
+        provider: string; modeId?: string; options: Record<string, unknown>;
+      } }) {
         launches.push({ id: agentId, provider: config.provider, mode: config.modeId });
         workerId = agentId;
         nativeMode = config.modeId ?? "build";
+        nativeOptions = config.options;
         return Object.assign(backend, { id: agentId });
       },
     } }) },
@@ -82,10 +108,16 @@ test("a live mode change keeps the turn running and carries the new mode into fa
   const dependencies = {
     getPaseo: () => paseo,
     getPresets: async () => [{
-      id: "cheapskate", name: "Cheapskate", ...chainSettings.parse({ chain: "local/local\nlocal/backup" }),
+      id: "cheapskate", name: "Cheapskate", ...chainSettings.parse({
+        chain: startsOnCursor ? "cursor/default\nopencode/local\nopencode/backup" : "opencode/local\nopencode/backup",
+        mappings: startsOnCursor ? ["opencode/local", "opencode/backup"].map((destination) => ({
+          source: "cursor/default", sourceMode: "agent", destination, destinationMode: "build",
+        })) : [],
+      }),
     }],
     async setBackendMode(id: string, mode: string) {
       assert.equal(id, workerId);
+      if (mode === "plan") assert.equal(nativeOptions.auto_accept, false);
       if (failModeChange) throw new Error("Backend refused mode change.");
       if (holdModeChange) {
         modeChangeStarted.resolve();
@@ -113,20 +145,45 @@ test("a live mode change keeps the turn running and carries the new mode into fa
     await connection.send({
       type: "session.open", requestId: "open", sessionId: "session", history: "skip",
       config: { cwd: home, env: { [ownerEnvKey]: ownerId }, mcpServers: {}, model: "cheapskate",
-        mode: "build", persist: true, settings: {}, providerOptions: {} },
+        mode: startsOnCursor ? "agent" : "build", persist: true, settings: {}, providerOptions: { auto_accept: true } },
     });
     await prompt("first");
     const complete = await turnStarted.promise;
+    assert.equal(nativeOptions.auto_accept, true);
+    if (startsOnCursor) {
+      await configure("refused");
+      assert.deepEqual(events.find((event) => event.type === "request.failed" && event.requestId === "refused"),
+        { type: "request.failed", requestId: "refused", error: { message: "Backend refused mode change." } });
+      assert.equal(nativeOptions.auto_accept, false);
+      complete(true);
+      assert.equal(await finished.promise, "completed");
+      assert.deepEqual(launches.map(({ provider, mode }) => ({ provider, mode })), [
+        { provider: "cursor/default", mode: "agent" },
+        { provider: "opencode/local", mode: "build" },
+        { provider: "opencode/backup", mode: "build" },
+      ]);
+      assert.equal(nativeOptions.auto_accept, true);
+      return;
+    }
+    await configure("option-refused");
+    assert.deepEqual(events.find((event) => event.type === "request.failed" && event.requestId === "option-refused"),
+      { type: "request.failed", requestId: "option-refused", error: { message: "Backend refused option change." } });
+    assert.equal(nativeMode, "build");
+    assert.equal(nativeOptions.auto_accept, true);
+
+    failOptionChange = false;
     await configure("refused");
     assert.deepEqual(events.find((event) => event.type === "request.failed" && event.requestId === "refused"),
       { type: "request.failed", requestId: "refused", error: { message: "Backend refused mode change." } });
     assert.equal(events.findLast((event) => event.type === "session.config")?.config.mode, "build");
+    assert.equal(events.findLast((event) => event.type === "session.config")?.config.providerOptions?.auto_accept, false);
 
     failModeChange = false;
     await configure("apply");
     assert.deepEqual(events.find((event) => "requestId" in event && event.requestId === "apply"),
       { type: "request.completed", requestId: "apply" });
     assert.equal(events.findLast((event) => event.type === "session.config")?.config.mode, "plan");
+    assert.equal(events.findLast((event) => event.type === "session.config")?.config.providerOptions?.auto_accept, false);
     assert.equal(events.filter((event) => event.type === "session.turn").length, 1);
     complete();
     assert.equal(await finished.promise, "completed");
@@ -153,11 +210,20 @@ test("a live mode change keeps the turn running and carries the new mode into fa
     await switchDuringFailure;
     assert.equal(await finished.promise, "completed");
     assert.deepEqual(launches.map(({ provider, mode }) => ({ provider, mode })), [
-      { provider: "local/local", mode: "build" },
-      { provider: "local/backup", mode: "build" },
+      { provider: "opencode/local", mode: "build" },
+      { provider: "opencode/backup", mode: "build" },
     ]);
+    await connection.send({
+      type: "session.configure", sessionId: "session", requestId: "enable",
+      changes: { providerOptions: { auto_accept: true } },
+    });
+    assert.equal(events.findLast((event) => event.type === "session.config")?.config.providerOptions?.auto_accept, true);
+    await configure("idle-plan");
+    const idlePlan = events.findLast((event) => event.type === "session.config")?.config;
+    assert.equal(idlePlan?.mode, "plan");
+    assert.equal(idlePlan?.providerOptions?.auto_accept, false);
   } finally {
     holdModeChange?.resolve();
     await connection.close();
   }
-});
+}
