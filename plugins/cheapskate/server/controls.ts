@@ -78,6 +78,10 @@ export function closestMode(
 const performanceOptions = new Set(["fast", "fast_mode", "service_tier"]);
 const permissionOptions = new Set(["auto_accept", "permission"]);
 
+export function isOpenCodeBuildMode(mode: string | undefined): boolean {
+  return mode === "build" || mode === "free-build";
+}
+
 export function fallbackOptions(
   source: ModeCatalog,
   destination: ModeCatalog,
@@ -109,7 +113,8 @@ export function routePermissions(
   return mapped === null ? null : { mode, options: mapped };
 }
 
-// Explicit mappings use destination defaults when automatic routing cannot find a match.
+// Explicit mappings start from destination defaults and retain Cursor's Auto-accept
+// choice for OpenCode builds that expose the toggle.
 export function resolveBackendPermissions(
   source: BackendControls, destination: BackendControls, desired: string | undefined,
   options: Options, mappings?: ModeMappings,
@@ -134,7 +139,7 @@ export function resolveBackendPermissions(
   if (
     (source.id === "cursor" || source.family === "cursor") &&
     destination.family === "opencode" &&
-    destinationMode !== "plan" &&
+    isOpenCodeBuildMode(destinationMode) &&
     destination.controls.some((control) => control.type === "toggle" && control.key === "auto_accept") &&
     typeof options.auto_accept === "boolean"
   ) {

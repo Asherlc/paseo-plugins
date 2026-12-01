@@ -21,7 +21,7 @@ import { activeRoute, activeRouteKey, handledPrimaryKey, primaryRequestKey, quot
 import { receiptKind, receiptSchema, type Receipt, type RouteStep } from "../shared/receipt.ts";
 import { parseMessage, runBackend, type PaseoApi } from "./backend.ts";
 import { createCheckpoint, type Checkpoint } from "./checkpoint.ts";
-import { closestThinking, readControls, resolveBackendPermissions, type BackendControls, type Options } from "./controls.ts";
+import { closestThinking, isOpenCodeBuildMode, readControls, resolveBackendPermissions, type BackendControls, type Options } from "./controls.ts";
 import type { UsageStore } from "./usage.ts";
 import { prepareHandoff, rememberHandoff } from "./handoff.ts";
 import { canFallback, providerResetAt, startingBackend } from "./routing.ts";
@@ -414,6 +414,11 @@ class Session {
       for (const [key, value] of Object.entries(changes.providerOptions ?? changes.settings ?? {})) {
         if (value === null) delete options[key];
         else options[key] = value;
+      }
+      if (changes.mode !== undefined && mode && backend.family === "opencode"
+        && isOpenCodeBuildMode(this.selected.mode ?? backend.defaultMode) && !isOpenCodeBuildMode(mode)
+        && (options.auto_accept ?? backend.options.auto_accept) === true) {
+        options.auto_accept = false;
       }
       const next = await readControls(paseo, backend.selection, this.config.cwd, options);
       this.modelId = modelId;
@@ -808,6 +813,15 @@ class Session {
         const active: NonNullable<Turn["activeBackend"]> = {
           controls: backend,
           applyMode: async (mode) => {
+            if (backend.family === "opencode" && isOpenCodeBuildMode(requested.mode)
+              && !isOpenCodeBuildMode(mode) && requested.options.auto_accept === true) {
+              // Disable automatic approvals before the worker can enter the new mode.
+              await agent.setOptions({ auto_accept: false });
+              requested.options = { ...requested.options, auto_accept: false };
+              worker.config = requested;
+              intent.options = requested.options;
+              this.publishConfig();
+            }
             await (this.dependencies.setBackendMode ?? setBackendMode)(agent.id, mode);
             requested.mode = mode;
             worker.config = requested;
