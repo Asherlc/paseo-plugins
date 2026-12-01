@@ -85,11 +85,12 @@ class CandidateTests(unittest.TestCase):
             candidates(REPO)
 
     def test_only_successful_candidate_jobs_supply_their_plan_entries(self):
-        planned = [{"path": PATH}, {"path": "plugins/failed"}]
+        planned = [{"path": PATH, "revision": FIRST}, {"path": "plugins/failed", "revision": FIRST}]
         jobs = [
-            {"name": f"marketplace / Check {PATH}", "conclusion": "success"},
-            {"name": "Check plugins/failed", "conclusion": "failure"},
-            {"name": "Check plugins/unplanned", "conclusion": "success"},
+            {"name": f"marketplace / Check {PATH} @ {FIRST}", "conclusion": "success"},
+            {"name": f"Check plugins/failed @ {FIRST}", "conclusion": "failure"},
+            {"name": f"Check plugins/failed @ {SECOND}", "conclusion": "success"},
+            {"name": f"Check plugins/unplanned @ {FIRST}", "conclusion": "success"},
         ]
         self.assertEqual(check_results(planned, jobs), [planned[0]])
 
