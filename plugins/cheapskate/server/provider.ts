@@ -819,7 +819,6 @@ class Session {
               await agent.setOptions({ auto_accept: false });
               requested.options = { ...requested.options, auto_accept: false };
               worker.config = requested;
-              intent.options = requested.options;
               this.publishConfig();
             }
             await (this.dependencies.setBackendMode ?? setBackendMode)(agent.id, mode);
