@@ -1,0 +1,9 @@
+{
+  "id": "attachments-devin",
+  "name": "Devin attachments",
+  "description": "Preview Devin attachments in Paseo chat.",
+  "requirements": {
+    "paseo": ">=0.18.2"
+  },
+  "build": [["npm", "ci", "--omit=dev", "--ignore-scripts"]]
+}
