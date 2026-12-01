@@ -15,6 +15,22 @@ export async function repositoryForDirectory(cwd: string): Promise<string | null
   }
 }
 
+async function publicRepository(repo: string, request: typeof fetch, signal?: AbortSignal) {
+  try {
+    const path = repo.split("/").map(encodeURIComponent).join("/");
+    const timeout = AbortSignal.timeout(8000);
+    const response = await request(`https://api.github.com/repos/${path}`, {
+      redirect: "error",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+    if (!response.ok) return false;
+    const result = await response.json() as { private?: boolean; visibility?: string };
+    return result.private === false && (!result.visibility || result.visibility === "public");
+  } catch {
+    return false;
+  }
+}
+
 export async function queryDeepWiki({
   repo,
   question,
@@ -30,6 +46,9 @@ export async function queryDeepWiki({
 }, request: typeof fetch = fetch, signal?: AbortSignal) {
   const authenticated = service === "devin";
   if (authenticated && !token) throw new Error("Configure a Devin API token in Settings.");
+  if (!authenticated && !await publicRepository(repo, request, signal)) {
+    throw new Error("Public DeepWiki requires a public GitHub repository. Choose Devin for private repositories.");
+  }
   const url = new URL(authenticated ? "https://mcp.devin.ai/mcp" : "https://mcp.deepwiki.com/mcp");
   const headers = new Headers();
   if (authenticated) {

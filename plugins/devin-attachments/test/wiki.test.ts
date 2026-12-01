@@ -6,6 +6,13 @@ test("calls the repo question tool and scopes Devin credentials to authenticated
   for (const service of ["devin", "public"] as const) {
     const calls: string[] = [];
     const request: typeof fetch = async (input, options) => {
+      if (String(input) === "https://api.github.com/repos/example/project") {
+        assert.equal(service, "public");
+        assert.equal(new Headers(options?.headers).get("authorization"), null);
+        assert.equal(options?.body, undefined);
+        calls.push("github.visibility");
+        return Response.json({ private: false, visibility: "public" });
+      }
       assert.equal(String(input), service === "devin" ? "https://mcp.devin.ai/mcp" : "https://mcp.deepwiki.com/mcp");
       const headers = new Headers(options?.headers);
       assert.equal(headers.get("authorization"), service === "devin" ? "Bearer fixture-token" : null);
@@ -33,6 +40,21 @@ test("calls the repo question tool and scopes Devin credentials to authenticated
       service, token: "fixture-token", orgId: "org-test",
       repo: "example/project", question: "Where is routing implemented?",
     }, request), /\[routing\]\(https:\/\/github\.com/);
-    assert.deepEqual(calls, ["initialize", "notifications/initialized", "tools/call"]);
+    assert.deepEqual(calls, [
+      ...(service === "public" ? ["github.visibility"] : []),
+      "initialize", "notifications/initialized", "tools/call",
+    ]);
   }
+});
+
+test("keeps unverified repositories and questions out of public DeepWiki", async () => {
+  const requests: string[] = [];
+  const request: typeof fetch = async (input) => {
+    requests.push(String(input));
+    return new Response(null, { status: 404 });
+  };
+  await assert.rejects(queryDeepWiki({
+    service: "public", repo: "example/project", question: "Where is routing implemented?",
+  }, request), /public GitHub repository/);
+  assert.deepEqual(requests, ["https://api.github.com/repos/example/project"]);
 });

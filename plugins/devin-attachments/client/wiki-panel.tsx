@@ -50,7 +50,7 @@ export function WikiPanel({ props, settingsRevision, hasToken, orgId }: {
   });
   const [repoEdit, setRepoEdit] = useState<string>();
   const [question, setQuestion] = useState("");
-  const [service, setService] = useState<WikiRequest["service"]>(hasToken ? "devin" : "public");
+  const [service, setService] = useState<WikiRequest["service"]>("devin");
   const [job, setJob] = useState<{ id: number; input: WikiRequest }>();
   const repo = repoEdit ?? detected.data ?? "";
   const validRepo = repoSlug.safeParse(repo);
@@ -69,7 +69,7 @@ export function WikiPanel({ props, settingsRevision, hasToken, orgId }: {
         onValueChange={(value) => setService(value === "devin" ? "devin" : "public")} />
       {service === "public" && <Notice text="Public DeepWiki receives the repository name and question. Use it for public repositories." theme={theme} />}
       {service === "devin" && !hasToken && <Notice text="Set a Devin API token in Settings to query private repositories." theme={theme} />}
-      <Action label="Ask DeepWiki" theme={theme}
+      <Action label={service === "public" ? "Ask Public DeepWiki" : "Ask DeepWiki"} theme={theme}
         disabled={!validRepo.success || !questionText || (service === "devin" && !hasToken)}
         onPress={() => {
           if (!validRepo.success) return;
