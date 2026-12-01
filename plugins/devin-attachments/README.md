@@ -19,7 +19,7 @@ Open **Devin** beside your workspace’s PR and chats. Review Devin’s recordin
    - **Devin API token** accepts a Devin v3 service-user key or personal access token with the organization’s `ViewOrgSessions` permission. To replace it, enter the new token and save. To remove it, select **Clear**, then **Save**. [Devin authentication](https://docs.devin.ai/api-reference/authentication) · [Download permissions](https://docs.devin.ai/api-reference/v3/attachments/get-organizations-attachments.md)
    - **Attachment hostname** is your Devin web hostname. The default is `amplitude.devinenterprise.com`.
    - **Default organization ID** supplies the organization for standalone HTTPS links. A `devin:///attachments_private/<org_id>/<uuid>` link supplies its own organization ID.
-   - **Default session ID** supplies the source session’s `devin-…` ID for attachment lookups. A matching HTTPS attachment link or a Devin session link in the same reply also supplies the context for a bare `devin://` link.
+   - **Default session ID** supplies the source session’s `devin-…` ID for attachment lookups when the link’s organization matches the default organization. Filename or session context in the reply takes precedence, followed by a linked session from the same organization.
 
 Paseo saves these settings in host-side JSON and shares them with clients authorized to manage the daemon. The token entry is masked. Changes take effect when you save. If you used an environment variable in an earlier version, enter the token once in this screen.
 

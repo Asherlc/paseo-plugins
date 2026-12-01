@@ -47,14 +47,28 @@ test("calls the repo question tool and scopes Devin credentials to authenticated
   }
 });
 
-test("keeps unverified repositories and questions out of public DeepWiki", async () => {
-  const requests: string[] = [];
-  const request: typeof fetch = async (input) => {
-    requests.push(String(input));
-    return new Response(null, { status: 404 });
-  };
+test("blocks public DeepWiki unless GitHub verifies the repository is public", async () => {
+  for (const [response, reason] of [
+    [new Response(null, { status: 404 }), /public GitHub repository/],
+    [Response.json({ private: true, visibility: "private" }), /public GitHub repository/],
+    [new Response("Rate limited", { status: 429 }), /Could not verify repository visibility/],
+  ] as const) {
+    const requests: string[] = [];
+    const request: typeof fetch = async (input) => {
+      requests.push(String(input));
+      return response;
+    };
+    await assert.rejects(queryDeepWiki({
+      service: "public", repo: "example/project", question: "Where is routing implemented?",
+    }, request), reason);
+    assert.deepEqual(requests, ["https://api.github.com/repos/example/project"]);
+  }
+});
+
+test("reports a rejected Devin token without including provider response text", async () => {
   await assert.rejects(queryDeepWiki({
-    service: "public", repo: "example/project", question: "Where is routing implemented?",
-  }, request), /public GitHub repository/);
-  assert.deepEqual(requests, ["https://api.github.com/repos/example/project"]);
+    service: "devin", token: "fixture-token", repo: "example/project", question: "Where is routing implemented?",
+  }, async () => new Response("private details", { status: 401 })), {
+    message: "Devin rejected the API token. Check Devin settings.",
+  });
 });

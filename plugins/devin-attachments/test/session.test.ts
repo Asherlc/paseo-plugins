@@ -240,6 +240,20 @@ test("getSessionPreviews ignores forged hosts and links from user messages", asy
   mock.verify();
 });
 
+test("getSessionPreviews preserves Markdown link destinations and ignores code", async () => {
+  const exact = "https://app.preview.devinapps.com/report(v2)?state=done!";
+  const markdown = `[Open preview](${exact}) **https://other.preview.devinapps.com/test** \`https://example.preview.devinapps.com/\``;
+  const mock = simulate([
+    `${baseMessages}?first=100&after=repeated`,
+    () => okResponse({ items: [messageWithPreviews(markdown)], end_cursor: "repeated", has_next_page: true }),
+    "Bearer test-token",
+  ]);
+  const result = await getSessionPreviews(ref, token, "repeated", mock.request);
+  assert.deepEqual(result.urls, [exact, "https://other.preview.devinapps.com/test"]);
+  assert.equal(result.next, undefined);
+  mock.verify();
+});
+
 test("getSessionPreviews passes cursor as 'after' query param", async () => {
   const cursor = "cursor-123";
   const mock = simulate(

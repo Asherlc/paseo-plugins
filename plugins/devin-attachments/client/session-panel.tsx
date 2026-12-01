@@ -22,7 +22,7 @@ function ArtifactPreview({ file, props, input }: { file: Artifact; props: PanelP
       {open ? (
         <Attachment
           href={file.url}
-          input={{ attachmentId: file.id, orgId: input.orgId, filename: file.filename }}
+          input={{ attachmentId: file.id, orgId: input.orgId, sessionId: input.sessionId, filename: file.filename }}
           hintedContentType={file.contentType}
           hostId={host.id}
           settingsRevision={input.settingsRevision}
@@ -114,16 +114,26 @@ export function InsightsPanel({ props, input, session }: { props: PanelProps; in
   const { host, theme } = props;
   const read = useRpc(readInsights);
   const generate = useRpc(startInsights);
+  const [generationStartedAt, setGenerationStartedAt] = useState(0);
+  function waitingForAnalysis(state: { data?: RpcOutput<typeof readInsights>; dataUpdatedAt: number }) {
+    const status = state.data?.status;
+    const finished = state.dataUpdatedAt >= generationStartedAt && (status === "completed" || status === "failed");
+    return status === "started" || (generationStartedAt > 0 && Date.now() - generationStartedAt < 120_000 && !finished);
+  }
   const insights = useQuery({
     queryKey: ["devin-insights", host.id, input],
     queryFn: () => read(input),
-    refetchInterval: (query) => query.state.data?.status === "started" ? 5000 : false,
+    refetchInterval: (query) => waitingForAnalysis(query.state) ? 5000 : false,
     retry: false,
   });
   const start = useMutation({
     mutationFn: () => generate(input),
-    onSuccess: () => { void insights.refetch(); },
+    onSuccess: () => {
+      setGenerationStartedAt(Date.now());
+      void insights.refetch();
+    },
   });
+  if (waitingForAnalysis(insights)) return <Notice text="Devin is generating insights…" theme={theme} />;
   if (insights.isPending) return <Notice text="Loading Session Insights…" theme={theme} />;
   if (insights.isError) return <Notice text={insights.error.message} theme={theme} />;
   const { issues, status, suggestedPrompt } = insights.data;
@@ -132,7 +142,6 @@ export function InsightsPanel({ props, input, session }: { props: PanelProps; in
   return (
     <View style={{ gap: 12 }}>
       {status === "missing" && <Notice text={finished ? "No insights have been generated." : "Insights are available after the session ends."} theme={theme} />}
-      {status === "started" && <Notice text="Devin is generating insights…" theme={theme} />}
       {status === "failed" && <Notice text="The last analysis failed." theme={theme} />}
       {readyToGenerate && <Action label="Generate insights" theme={theme} disabled={start.isPending} onPress={() => start.mutate()} />}
       {start.isError && <Notice text={start.error.message} theme={theme} />}

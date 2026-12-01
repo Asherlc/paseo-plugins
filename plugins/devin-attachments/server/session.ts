@@ -1,3 +1,5 @@
+import type { Nodes } from "mdast";
+import { fromMarkdown } from "mdast-util-from-markdown";
 import { z } from "zod";
 import { pathSegment } from "../shared/attachments";
 import { previewUrl } from "../shared/workspace";
@@ -118,6 +120,18 @@ const messagesResponse = z.object({
 const previewUrlPattern = /https:\/\/[a-z0-9-]+\.preview\.devinapps\.com[^\s"'<>()\[\]{}]*/gi;
 const trailingMarkdownPunctuation = /[.,;:!?)]+$/;
 
+function* previewCandidates(node: Nodes): Generator<string> {
+  if (node.type === "link") {
+    yield node.url;
+  } else if (node.type === "text") {
+    for (const [url] of node.value.matchAll(previewUrlPattern)) {
+      yield url.replace(trailingMarkdownPunctuation, "");
+    }
+  } else if ("children" in node) {
+    for (const child of node.children) yield* previewCandidates(child);
+  }
+}
+
 export async function getSessionPreviews(
   ref: { orgId: string; sessionId: string },
   token: string,
@@ -137,8 +151,8 @@ export async function getSessionPreviews(
   const urls: string[] = [];
   for (const item of parsed.data.items) {
     if (item.source !== "devin") continue;
-    for (const match of item.message.matchAll(previewUrlPattern)) {
-      const link = previewUrl.safeParse(match[0].replace(trailingMarkdownPunctuation, ""));
+    for (const candidate of previewCandidates(fromMarkdown(item.message))) {
+      const link = previewUrl.safeParse(candidate);
       if (link.success && !seen.has(link.data)) {
         seen.add(link.data);
         urls.push(link.data);

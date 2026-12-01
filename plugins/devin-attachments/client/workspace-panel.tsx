@@ -33,8 +33,12 @@ function LinkEditor({ link, values, props, save, cancel, saving }: {
       setInvalid("Enter a Devin session link or an ID beginning with devin-.");
       return;
     }
+    const orgId = org.trim();
+    const sameSession = link?.orgId === orgId && link.sessionId === sessionId;
+    const previewUrl = preview.trim();
+    const keepPreview = previewUrl && (sameSession || previewUrl !== link?.previewUrl);
     const result = workspaceSession.safeParse({
-      sessionId, orgId: org.trim(), ...(preview.trim() ? { previewUrl: preview.trim() } : {}),
+      sessionId, orgId, ...(keepPreview ? { previewUrl } : {}),
     });
     if (!result.success) {
       setInvalid(result.error.issues[0]?.path[0] === "orgId" ? "Enter a Devin organization ID beginning with org-." : "Enter a valid private Devin preview link.");
@@ -112,6 +116,7 @@ export function DevinWorkspacePanel(props: PanelProps) {
     <Action label="Open Devin settings" onPress={openSettings} theme={theme} />
   );
   const { values, revision } = settings;
+  const wikiOrgId = link?.orgId ?? values.orgId;
   const input = link && { orgId: link.orgId, sessionId: link.sessionId, settingsRevision: revision };
   return (
     <ScrollView style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
@@ -121,9 +126,10 @@ export function DevinWorkspacePanel(props: PanelProps) {
           <Action key={name} label={name} active={section === name} theme={theme} onPress={() => setSection(name)} />
         ))}
       </View>
-      {section === "DeepWiki" ? (
-        <WikiPanel key={revision} props={props} settingsRevision={revision} hasToken={!!values.token} orgId={link?.orgId ?? values.orgId} />
-      ) : (
+      <View style={{ display: section === "DeepWiki" ? "flex" : "none" }}>
+        <WikiPanel key={`${revision}/${wikiOrgId}`} props={props} settingsRevision={revision} hasToken={!!values.token} orgId={wikiOrgId} />
+      </View>
+      {section !== "DeepWiki" && (
         <>
           {link && !editing ? (
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
@@ -138,7 +144,7 @@ export function DevinWorkspacePanel(props: PanelProps) {
           {save.isError && <Notice text="Couldn’t save this workspace’s Devin session." theme={theme} />}
           {!values.token && <Action label="Set a Devin API token" onPress={openSettings} theme={theme} />}
           {link && input && values.token && (
-            <LinkedSession props={props} input={input} link={link} section={section}
+            <LinkedSession key={`${input.orgId}/${input.sessionId}/${revision}`} props={props} input={input} link={link} section={section}
               fallbackUrl={`https://${values.host}/sessions/${link.sessionId}`} />
           )}
         </>

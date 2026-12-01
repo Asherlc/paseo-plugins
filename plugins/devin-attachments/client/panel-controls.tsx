@@ -1,6 +1,6 @@
 import { useAgent, useAgents, type PluginClientContext, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 
 export type PanelProps = PluginWorkspacePanelProps & { client: PluginClientContext };
@@ -33,7 +33,7 @@ export function Notice({ text, theme }: { text: string; theme: Theme }) {
 
 function DraftTarget({ id, theme, select }: { id: string; theme: Theme; select: () => void }) {
   const name = useAgent(id, (agent) => agent.title || agent.provider);
-  return <Action label={name ?? "Conversation"} onPress={select} theme={theme} />;
+  return <Action label={`${name ?? "Conversation"} · ${id.slice(0, 8)}`} onPress={select} theme={theme} />;
 }
 
 export function DraftActions({ text, props }: { text: string; props: PanelProps }) {
@@ -45,6 +45,9 @@ export function DraftActions({ text, props }: { text: string; props: PanelProps 
     where: (agent) => agent.workspaceId === workspaceId && !agent.background && agent.status !== "closed",
     orderBy: ["lastActivityAt", "desc"],
   });
+  useEffect(() => {
+    if (!agents.length) setChoosing(false);
+  }, [agents.length]);
   function append(agentId: string) {
     try {
       const [composer] = client.composers({ agentId });

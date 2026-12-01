@@ -19,6 +19,7 @@ export type AttachmentInput = z.output<typeof attachmentInput>;
 export const sessionArtifactInput = z.object({
   attachmentId: pathSegment,
   orgId: attachmentInput.shape.orgId.unwrap(),
+  sessionId: attachmentInput.shape.sessionId.unwrap(),
   filename: pathSegment,
 });
 export type SessionArtifactInput = z.output<typeof sessionArtifactInput>;

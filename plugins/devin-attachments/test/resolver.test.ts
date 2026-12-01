@@ -94,10 +94,22 @@ test("downloads listed artifacts using their Devin ID and filename", async () =>
   const mock = simulate(
     [`${api}/attachments/att_recording/${filename}`, () => Response.redirect(signed, 307), "Bearer test-token"],
     [signed, imageResponse],
+    [`${api}/attachments/att_recording/wrong.webp`, () => new Response(null, { status: 404 }), "Bearer test-token"],
   );
   const { resolveArtifact } = createResolver({ request: mock.request, config });
-  const artifact = { attachmentId: "att_recording", orgId, filename };
+  const artifact = { attachmentId: "att_recording", orgId, sessionId, filename };
   assert.deepEqual(await resolveArtifact(artifact), { bytes: image, filename, contentType: "image/webp" });
   assert.deepEqual(await resolveArtifact(artifact), { bytes: image, filename, contentType: "image/webp" });
+  assert.deepEqual(await resolveArtifact({ ...artifact, filename: "wrong.webp" }), { error: "not found" });
   mock.verify();
+});
+
+test("does not look up an attachment in another organization's default session", async () => {
+  const requests: string[] = [];
+  const { resolve } = createResolver({ config, request: async (url) => {
+    requests.push(String(url));
+    return new Response(null, { status: 404 });
+  } });
+  assert.deepEqual(await resolve({ uuid, orgId: "org-other" }), { error: "Devin session ID or filename required" });
+  assert.deepEqual(requests, [bare]);
 });

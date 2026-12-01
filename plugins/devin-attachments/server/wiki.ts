@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { githubRepoFromRemote } from "../shared/workspace";
 
 const run = promisify(execFile);
@@ -23,11 +23,14 @@ async function publicRepository(repo: string, request: typeof fetch, signal?: Ab
       redirect: "error",
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
-    if (!response.ok) return false;
+    if (!response.ok) {
+      await response.body?.cancel();
+      return response.status === 404 ? false : undefined;
+    }
     const result = await response.json() as { private?: boolean; visibility?: string };
     return result.private === false && (!result.visibility || result.visibility === "public");
   } catch {
-    return false;
+    return undefined;
   }
 }
 
@@ -46,8 +49,10 @@ export async function queryDeepWiki({
 }, request: typeof fetch = fetch, signal?: AbortSignal) {
   const authenticated = service === "devin";
   if (authenticated && !token) throw new Error("Configure a Devin API token in Settings.");
-  if (!authenticated && !await publicRepository(repo, request, signal)) {
-    throw new Error("Public DeepWiki requires a public GitHub repository. Choose Devin for private repositories.");
+  if (!authenticated) {
+    const visibility = await publicRepository(repo, request, signal);
+    if (visibility === undefined) throw new Error("Could not verify repository visibility with GitHub. Try again.");
+    if (!visibility) throw new Error("Public DeepWiki requires a public GitHub repository. Choose Devin for private repositories.");
   }
   const url = new URL(authenticated ? "https://mcp.devin.ai/mcp" : "https://mcp.deepwiki.com/mcp");
   const headers = new Headers();
@@ -74,7 +79,10 @@ export async function queryDeepWiki({
       .trim();
     if (!answer) throw new Error();
     return answer;
-  } catch {
+  } catch (error) {
+    if (authenticated && error instanceof StreamableHTTPError && error.code === 401) {
+      throw new Error("Devin rejected the API token. Check Devin settings.");
+    }
     throw new Error("DeepWiki could not answer. Check repository access and indexing.");
   } finally {
     await client.close().catch(() => {});

@@ -215,10 +215,11 @@ export function createResolver({
 
   async function resolve(input: AttachmentInput): Promise<Result> {
     if (!attachmentHost.safeParse(host).success) return { error: "invalid attachment host" };
+    const requestedOrg = input.orgId ?? orgDefault;
     const parsed = attachmentInput.safeParse({
       ...input,
-      orgId: input.orgId ?? orgDefault,
-      sessionId: input.sessionId ?? sessionDefault,
+      orgId: requestedOrg,
+      sessionId: input.sessionId ?? (requestedOrg === orgDefault ? sessionDefault : undefined),
     });
     if (!parsed.success) return { error: "invalid attachment reference" };
     const { uuid, orgId, sessionId, filename } = parsed.data;
@@ -226,10 +227,10 @@ export function createResolver({
     return resolveCached(key, JSON.stringify([key, sessionId, filename]), () => download(parsed.data));
   }
 
-  async function resolveArtifact({ orgId, attachmentId, filename }: SessionArtifactInput): Promise<Result> {
+  async function resolveArtifact({ orgId, sessionId, attachmentId, filename }: SessionArtifactInput): Promise<Result> {
     if (!token) return { error: "auth required" };
-    const key = JSON.stringify([orgId, attachmentId]);
-    return resolveCached(key, JSON.stringify([key, filename]), () => getFile(
+    const key = JSON.stringify([orgId, attachmentId, filename]);
+    return resolveCached(key, JSON.stringify([key, sessionId]), () => getFile(
       `${apiOrigin}/v3/organizations/${orgId}/attachments/${encodeURIComponent(attachmentId)}/${encodeURIComponent(filename)}`,
       attachmentId,
       filename,
