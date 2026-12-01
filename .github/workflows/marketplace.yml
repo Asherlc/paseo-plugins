@@ -1,0 +1,118 @@
+name: Paseo Marketplace
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - '.github/scripts/marketplace.py'
+      - '.github/scripts/test_marketplace.py'
+      - '.github/workflows/marketplace.yml'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Check what would be submitted
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      release_commit:
+        description: Pinned Cheapskate release commit
+        type: string
+        required: true
+    secrets:
+      MARKETPLACE_TOKEN:
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('paseo-marketplace-pr-{0}', github.event.number) || 'paseo-marketplace' }}
+  cancel-in-progress: false
+
+jobs:
+  check-workflow:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s .github/scripts -p 'test_marketplace.py'
+
+  plan:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      candidates: ${{ steps.plan.outputs.candidates }}
+      source: ${{ steps.plan.outputs.source }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Find unpublished plugin revisions
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.MARKETPLACE_TOKEN }}
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then
+            echo '::error::Set the MARKETPLACE_TOKEN repository secret to a GitHub token with public_repo access.'
+            exit 1
+          fi
+          args=()
+          if [ -n "$RELEASE_COMMIT" ]; then
+            args+=(--release-commit "$RELEASE_COMMIT")
+          fi
+          python3 -B .github/scripts/marketplace.py plan "$RUNNER_TEMP/marketplace-plan.json" "${args[@]}"
+          printf 'candidates=%s\nsource=%s\n' "$(cat "$RUNNER_TEMP/marketplace-plan.json")" "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  check:
+    needs: plan
+    if: needs.plan.outputs.candidates != '[]'
+    runs-on: ubuntu-latest
+    outputs:
+      candidates: ${{ steps.check.outputs.candidates }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.source }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check plugin packages
+        id: check
+        env:
+          CANDIDATES: ${{ needs.plan.outputs.candidates }}
+        run: |
+          printf '%s\n' "$CANDIDATES" > "$RUNNER_TEMP/marketplace-plan.json"
+          result=0
+          python3 -B .github/scripts/marketplace.py check "$RUNNER_TEMP/marketplace-plan.json" "$RUNNER_TEMP/marketplace-checked.json" || result=$?
+          if [ -f "$RUNNER_TEMP/marketplace-checked.json" ]; then
+            printf 'candidates=%s\n' "$(cat "$RUNNER_TEMP/marketplace-checked.json")" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$result"
+
+  publish:
+    needs: [plan, check]
+    if: ${{ !cancelled() && needs.check.outputs.candidates != '' && needs.check.outputs.candidates != '[]' && !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.source }}
+          persist-credentials: false
+      - name: Submit checked revisions
+        env:
+          GH_TOKEN: ${{ secrets.MARKETPLACE_TOKEN }}
+          PLANNED: ${{ needs.plan.outputs.candidates }}
+          CHECKED: ${{ needs.check.outputs.candidates }}
+        run: |
+          jq -n --argjson planned "$PLANNED" --argjson checked "$CHECKED" '$planned | map(select(. as $candidate | $checked | index($candidate)))' > "$RUNNER_TEMP/marketplace-checked.json"
+          python3 -B .github/scripts/marketplace.py submit "$RUNNER_TEMP/marketplace-checked.json"
