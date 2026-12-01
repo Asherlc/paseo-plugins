@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from marketplace import eligible, source_history, source_url
+from marketplace import candidates, check_results, eligible, source_history, source_url, still_current
 
 
 REPO = "Asherlc/paseo-plugins"
@@ -41,6 +41,37 @@ class CandidateTests(unittest.TestCase):
         git.return_value = ""
         self.assertFalse(eligible(PATH, THIRD, [], FIRST))
         git.assert_called_once_with("diff", "--name-only", FIRST, THIRD, "--", PATH, "shared")
+
+    @patch("marketplace.approved_revision", return_value=None)
+    @patch("marketplace.registry_issues", return_value=[])
+    @patch("marketplace.release_revision", return_value=SECOND)
+    @patch("marketplace.git")
+    def test_release_trigger_recovers_full_backfill_if_it_replaces_a_pending_run(self, git, _release, _issues, _pin):
+        git.side_effect = [
+            THIRD,
+            "plugins/cheapskate/paseo-plugin.json\nplugins/example/paseo-plugin.json",
+            '{"id": "cheapskate"}', '{"id": "example"}',
+        ]
+        self.assertEqual(
+            [(item["path"], item["revision"]) for item in candidates(REPO, FIRST)],
+            [("plugins/cheapskate", SECOND), (PATH, THIRD)],
+        )
+
+    def test_only_successful_candidate_jobs_supply_their_plan_entries(self):
+        planned = [{"path": PATH}, {"path": "plugins/failed"}]
+        jobs = [
+            {"name": f"marketplace / Check {PATH}", "conclusion": "success"},
+            {"name": "Check plugins/failed", "conclusion": "failure"},
+            {"name": "Check plugins/unplanned", "conclusion": "success"},
+        ]
+        self.assertEqual(check_results(planned, jobs), [planned[0]])
+
+    @patch("marketplace.git")
+    def test_submission_ignores_a_stale_check_when_current_contents_differ(self, git):
+        git.return_value = "plugins/example/index.client.tsx"
+        self.assertFalse(still_current(PATH, FIRST, SECOND))
+        git.return_value = ""
+        self.assertTrue(still_current(PATH, FIRST, SECOND))
 
 
 if __name__ == "__main__":

@@ -98,6 +98,9 @@ jobs:
   marketplace:
     needs: release
     if: needs.release.outputs.commit != ''
+    permissions:
+      actions: read
+      contents: read
     uses: ./.github/workflows/marketplace.yml
     with:
       release_commit: ${{ needs.release.outputs.commit }}

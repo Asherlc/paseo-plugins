@@ -26,9 +26,10 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('paseo-marketplace-pr-{0}', github.event.number) || 'paseo-marketplace' }}
+  group: ${{ (github.event_name == 'pull_request' || inputs.dry_run) && format('paseo-marketplace-check-{0}', github.run_id) || 'paseo-marketplace' }}
   cancel-in-progress: false
 
 jobs:
@@ -56,14 +57,11 @@ jobs:
       - name: Find unpublished plugin revisions
         id: plan
         env:
-          GH_TOKEN: ${{ secrets.MARKETPLACE_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          MARKETPLACE_SUBMITTER: ${{ vars.MARKETPLACE_SUBMITTER }}
           RELEASE_COMMIT: ${{ inputs.release_commit }}
         run: |
           set -euo pipefail
-          if [ -z "$GH_TOKEN" ]; then
-            echo '::error::Set the MARKETPLACE_TOKEN repository secret to a GitHub token with public_repo access.'
-            exit 1
-          fi
           args=()
           if [ -n "$RELEASE_COMMIT" ]; then
             args+=(--release-commit "$RELEASE_COMMIT")
@@ -72,11 +70,14 @@ jobs:
           printf 'candidates=%s\nsource=%s\n' "$(cat "$RUNNER_TEMP/marketplace-plan.json")" "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   check:
+    name: Check ${{ matrix.candidate.path }}
     needs: plan
     if: needs.plan.outputs.candidates != '[]'
     runs-on: ubuntu-latest
-    outputs:
-      candidates: ${{ steps.check.outputs.candidates }}
+    strategy:
+      fail-fast: false
+      matrix:
+        candidate: ${{ fromJSON(needs.plan.outputs.candidates) }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -87,32 +88,38 @@ jobs:
         with:
           node-version: 22
       - name: Check plugin packages
-        id: check
         env:
-          CANDIDATES: ${{ needs.plan.outputs.candidates }}
+          CANDIDATE: ${{ toJSON(matrix.candidate) }}
         run: |
-          printf '%s\n' "$CANDIDATES" > "$RUNNER_TEMP/marketplace-plan.json"
-          result=0
-          python3 -B .github/scripts/marketplace.py check "$RUNNER_TEMP/marketplace-plan.json" "$RUNNER_TEMP/marketplace-checked.json" || result=$?
-          if [ -f "$RUNNER_TEMP/marketplace-checked.json" ]; then
-            printf 'candidates=%s\n' "$(cat "$RUNNER_TEMP/marketplace-checked.json")" >> "$GITHUB_OUTPUT"
-          fi
-          exit "$result"
+          printf '[%s]\n' "$CANDIDATE" > "$RUNNER_TEMP/marketplace-plan.json"
+          python3 -B .github/scripts/marketplace.py check "$RUNNER_TEMP/marketplace-plan.json" "$RUNNER_TEMP/marketplace-checked.json"
 
   publish:
     needs: [plan, check]
-    if: ${{ !cancelled() && needs.check.outputs.candidates != '' && needs.check.outputs.candidates != '[]' && !inputs.dry_run }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.check.result != 'skipped' && !inputs.dry_run }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.plan.outputs.source }}
+          fetch-depth: 0
           persist-credentials: false
+      - name: Read package-check results
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLANNED: ${{ needs.plan.outputs.candidates }}
+        run: |
+          printf '%s\n' "$PLANNED" > "$RUNNER_TEMP/marketplace-plan.json"
+          gh api --paginate --slurp -X GET "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" -F per_page=100 > "$RUNNER_TEMP/marketplace-jobs.json"
+          python3 -B .github/scripts/marketplace.py collect "$RUNNER_TEMP/marketplace-plan.json" "$RUNNER_TEMP/marketplace-jobs.json" "$RUNNER_TEMP/marketplace-checked.json"
+          git fetch --tags origin refs/heads/main:refs/remotes/origin/main
       - name: Submit checked revisions
         env:
           GH_TOKEN: ${{ secrets.MARKETPLACE_TOKEN }}
-          PLANNED: ${{ needs.plan.outputs.candidates }}
-          CHECKED: ${{ needs.check.outputs.candidates }}
+          MARKETPLACE_SUBMITTER: ${{ vars.MARKETPLACE_SUBMITTER }}
         run: |
-          jq -n --argjson planned "$PLANNED" --argjson checked "$CHECKED" '$planned | map(select(. as $candidate | $checked | index($candidate)))' > "$RUNNER_TEMP/marketplace-checked.json"
+          if [ -z "$GH_TOKEN" ]; then
+            echo '::error::Set the MARKETPLACE_TOKEN repository secret to a GitHub token with public_repo access.'
+            exit 1
+          fi
           python3 -B .github/scripts/marketplace.py submit "$RUNNER_TEMP/marketplace-checked.json"

@@ -32,7 +32,7 @@ def source_url(repository, path, revision):
 
 def registry_issues(repository):
     owner = repository.split("/")[0].lower()
-    submitter = run("gh", "api", "user", "--jq", ".login").lower()
+    submitter = (os.environ.get("MARKETPLACE_SUBMITTER") or owner).lower()
     for author in sorted({owner, submitter}):
         pages = json.loads(run(
             "gh", "api", "--paginate", "--slurp", "-X", "GET",
@@ -93,15 +93,25 @@ def eligible(path, revision, submissions, approved):
     return bool(git("diff", "--name-only", previous, revision, "--", path, "shared"))
 
 
+def release_revision(repository, head):
+    published = {
+        release["tagName"] for release in json.loads(run(
+            "gh", "release", "list", "--repo", repository, "--exclude-drafts",
+            "--exclude-pre-releases", "--limit", "100", "--json", "tagName",
+        ))
+    }
+    releases = git("tag", "--merged", head, "--sort=-version:refname", "--list", "v[0-9]*").splitlines()
+    latest = next((tag for tag in releases if tag in published), None)
+    return git("rev-parse", f"refs/tags/{latest}^{{commit}}") if latest else None
+
+
 def candidates(repository, release_commit=None):
     head = git("rev-parse", "HEAD")
-    releases = git("tag", "--merged", head, "--sort=-version:refname", "--list", "v[0-9]*").splitlines()
-    release = git("rev-parse", f"refs/tags/{releases[0]}^{{commit}}") if releases else None
+    release = release_revision(repository, head)
     if release_commit and not SHA.fullmatch(release_commit):
         raise ValueError("Expected a pinned Cheapskate release commit")
     if release_commit and release_commit != release:
-        print("A newer Cheapskate release superseded this invocation.")
-        return []
+        print("Checking the latest tagged Cheapskate release instead of the supplied revision.")
 
     history = source_history(repository, registry_issues(repository))
     selected = []
@@ -110,28 +120,29 @@ def candidates(repository, release_commit=None):
         path = str(Path(manifest).parent)
         if not PLUGIN_PATH.fullmatch(path):
             continue
-        if release_commit and path != RELEASE_PLUGIN:
-            continue
         revision = release if path == RELEASE_PLUGIN else head
         if not revision:
             continue
-        config = json.loads(git("show", f"{revision}:{manifest}"))
-        plugin_id = config.get("id", "")
-        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", plugin_id):
-            raise ValueError(f"Invalid plugin ID in {manifest}")
-        submissions = history.get(path, [])
-        approved = None if submissions else approved_revision(repository, path, plugin_id)
-        if eligible(path, revision, submissions, approved):
-            selected.append({
-                "name": config.get("name") or plugin_id,
-                "description": " ".join(config.get("description", "").split()),
-                "path": path,
-                "revision": revision,
-                "source": source_url(repository, path, revision),
-            })
-            print(f"Candidate: {path} at {revision}")
-        else:
-            print(f"Already submitted or unchanged: {path}")
+        try:
+            config = json.loads(git("show", f"{revision}:{manifest}"))
+            plugin_id = config.get("id", "")
+            if not isinstance(plugin_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", plugin_id):
+                raise ValueError("Invalid plugin ID")
+            submissions = history.get(path, [])
+            approved = None if submissions else approved_revision(repository, path, plugin_id)
+            if eligible(path, revision, submissions, approved):
+                selected.append({
+                    "name": config.get("name") or plugin_id,
+                    "description": " ".join(config.get("description", "").split()),
+                    "path": path,
+                    "revision": revision,
+                    "source": source_url(repository, path, revision),
+                })
+                print(f"Candidate: {path} at {revision}")
+            else:
+                print(f"Already submitted or unchanged: {path}")
+        except (AttributeError, TypeError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+            print(f"::error::Cannot plan {path}: {error}")
     return selected
 
 
@@ -170,8 +181,22 @@ def check_candidates(planned, checked_file):
     return int(len(checked) != len(planned))
 
 
+def check_results(planned, jobs):
+    passed = {
+        job["name"].split(" / ")[-1]
+        for job in jobs if job.get("conclusion") == "success"
+    }
+    return [item for item in planned if f"Check {item['path']}" in passed]
+
+
+def still_current(path, revision, current):
+    return bool(current) and (revision == current or not git("diff", "--name-only", revision, current, "--", path, "shared"))
+
+
 def submit(repository, checked):
     history = source_history(repository, registry_issues(repository))
+    head = git("rev-parse", "origin/main")
+    release = release_revision(repository, head)
     failed = False
     for candidate in checked:
         path, revision = candidate["path"], candidate["revision"]
@@ -179,6 +204,10 @@ def submit(repository, checked):
             raise ValueError("Invalid candidate source")
         if revision in history.get(path, []):
             print(f"Already submitted: {path} at {revision}")
+            continue
+        current = release if path == RELEASE_PLUGIN else head
+        if not still_current(path, revision, current):
+            print(f"Superseded by a newer revision: {path} at {revision}")
             continue
         url = source_url(repository, path, revision)
         title = " ".join(candidate["name"].split())[:140]
@@ -204,11 +233,20 @@ def main():
     check = phases.add_parser("check")
     check.add_argument("input", type=Path)
     check.add_argument("output", type=Path)
+    collect = phases.add_parser("collect")
+    collect.add_argument("planned", type=Path)
+    collect.add_argument("jobs", type=Path)
+    collect.add_argument("output", type=Path)
     publish = phases.add_parser("submit")
     publish.add_argument("input", type=Path)
     args = parser.parse_args()
     if args.phase == "check":
         return check_candidates(json.loads(args.input.read_text()), args.output)
+    if args.phase == "collect":
+        jobs = [job for page in json.loads(args.jobs.read_text()) for job in page["jobs"]]
+        checked = check_results(json.loads(args.planned.read_text()), jobs)
+        args.output.write_text(json.dumps(checked))
+        return 0
     repository = os.environ["GITHUB_REPOSITORY"]
     if args.phase == "plan":
         args.output.write_text(json.dumps(candidates(repository, args.release_commit)))
