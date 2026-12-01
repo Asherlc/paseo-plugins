@@ -16,7 +16,7 @@ import {
   type ProviderTimelineItem,
   type ProviderUsage,
 } from "@getpaseo/plugin/server/provider";
-import { billingDecision, defaultModel, parseChain, primarySelection, providerId, type Preset } from "../shared/settings.ts";
+import { billingDecision, defaultModel, eligibleBackends, parseChain, primarySelection, providerId, type Preset } from "../shared/settings.ts";
 import { activeRoute, activeRouteKey, handledPrimaryKey, primaryRequestKey, quotaResetsKey, type RouteChange } from "../shared/route-status.ts";
 import { receiptKind, receiptSchema, type Receipt, type RouteStep } from "../shared/receipt.ts";
 import { parseMessage, runBackend, type PaseoApi } from "./backend.ts";
@@ -93,8 +93,19 @@ async function catalog(presets: Preset[], paseo?: PaseoApi, cwd?: string): Promi
   }));
   const primary = backends[0];
   const modes = new Map(primary?.modes.map((mode) => [mode.id, mode]));
-  for (const backend of backends.slice(1)) {
-    for (const mode of backend?.modes ?? []) if (!modes.has(mode.id)) modes.set(mode.id, mode);
+  const additionalModes = backends.slice(1).flatMap((backend) => backend?.modes ?? []);
+  if (paseo) {
+    const primaryProviders = new Set(backends.map((backend) => backend?.id));
+    const providers = new Set(presets.flatMap(eligibleBackends).map((selection) => selection.split("/", 1)[0]));
+    const fallbackModes = await Promise.all([...providers].filter((id) => !primaryProviders.has(id)).map(async (id) => {
+      const result = await paseo.providers.listModes(id, { cwd }).catch(() => undefined);
+      return result?.error ? [] : result?.modes ?? [];
+    }));
+    additionalModes.push(...fallbackModes.flat());
+  }
+  for (const { id, label, description } of additionalModes) {
+    // Only the default chain's primary determines unattended creation eligibility.
+    if (!modes.has(id)) modes.set(id, { id, label, description });
   }
   return {
     models: presets.length ? presets.map((preset, index) => nativeModel(presetModel(preset), backends[index])) : [baseModel],
@@ -124,15 +135,32 @@ async function setBackendMode(agentId: string, mode: string) {
   await execCommand(process.env.PASEO_CLI || "paseo", args, { timeout: 10_000 });
 }
 
+async function readPermissionSource(
+  eligible: string[], preferred: string, mode: string | undefined,
+  read: (selection: string) => Promise<BackendControls | undefined>,
+) {
+  const source = await read(preferred);
+  if (!source || !mode || source.modes.some(({ id }) => id === mode)) return source;
+  for (const selection of eligible) {
+    if (selection === preferred) continue;
+    const backend = await read(selection);
+    // A failed read cannot tell us whether this mode ID belongs to this backend.
+    if (!backend || backend.modes.some(({ id }) => id === mode)) return backend;
+  }
+  return source;
+}
+
 async function profileConfig(config: ProviderSessionConfig, dependencies: Dependencies) {
   const model = config.model ?? defaultModel.id;
   const presets = await dependencies.getPresets();
   const preset = presets.find(({ id }) => id === model);
-  const selection = preset && primarySelection(preset);
+  const eligible = preset ? eligibleBackends(preset) : [];
+  const selection = eligible[0];
   const paseo = dependencies.getPaseo();
   const options = { ...config.providerOptions } as Options;
   const backend = paseo && selection
-    ? await readControls(paseo, selection, config.cwd, options).catch(() => undefined)
+    ? await readPermissionSource(eligible, selection, config.mode,
+      (selection) => readControls(paseo, selection, config.cwd, options).catch(() => undefined))
     : undefined;
   return {
     model,
@@ -162,7 +190,7 @@ export function createProvider(dependencies: Dependencies): ProviderRegistration
     async getCatalogCacheKey(options) {
       const presets = await dependencies.getPresets().catch(() => []);
       return JSON.stringify({
-        presets: presets.map((preset) => [preset.id, preset.name, primarySelection(preset)]),
+        presets: presets.map((preset) => [preset.id, preset.name, eligibleBackends(preset)]),
         ready: Boolean(dependencies.getPaseo()),
         cwd: options.scope === "workspace" ? options.cwd : undefined,
       });
@@ -335,14 +363,24 @@ class Session {
     const presets = await this.dependencies.getPresets().catch(() => []);
     this.models = presets.length ? presets.map(presetModel) : [baseModel];
     const preset = presets.find(({ id }) => id === this.modelId);
-    const selection = this.state.lastSelection ?? this.state.worker?.selection ?? (preset && primarySelection(preset));
+    const previousSelection = this.state.lastSelection ?? this.state.worker?.selection;
+    const eligible = !previousSelection && preset ? eligibleBackends(preset) : [];
+    const selection = previousSelection ?? eligible[0];
     if (paseo && selection) {
-      this.backend = await readControls(paseo, selection, this.config.cwd, this.selected.options).catch(() => undefined);
+      this.backend = await readPermissionSource(eligible, selection, this.selected.mode,
+        (selection) => readControls(paseo, selection, this.config.cwd, this.selected.options).catch(() => undefined));
       if (this.backend) {
-        const { modes, thinking } = this.backend;
-        if (this.selected.mode === "default" && !modes.some(({ id }) => id === "default")) this.selected.mode = undefined;
-        if (this.selected.thinking === "auto" && !thinking.some(({ id }) => id === "auto")) this.selected.thinking = undefined;
+        this.normalizeLegacyDefault(this.backend);
+        if (this.selected.thinking === "auto" && !this.backend.thinking.some(({ id }) => id === "auto")) this.selected.thinking = undefined;
       }
+    }
+  }
+
+  private normalizeLegacyDefault(backend: BackendControls) {
+    // Old checkpoints may have used "default" as a placeholder for an already chosen backend.
+    if ((this.state.lastSelection || this.state.worker) && this.selected.mode === "default"
+      && this.state.worker?.config?.mode !== "default" && !backend.modes.some(({ id }) => id === "default")) {
+      this.selected.mode = undefined;
     }
   }
 
@@ -587,7 +625,7 @@ class Session {
     turn.receipt.chain = preset.name;
     if (signal.aborted) return "canceled";
     if (!chain.length) throw new Error("Add a fallback chain in Settings → Plugins → Cheapskate.");
-    const eligible = chain.filter((selection) => billingDecision(preset.billing, preset.costs[selection]) !== "skip");
+    const eligible = eligibleBackends(preset);
     const primary = eligible[0];
     if (!primary) {
       for (const selection of chain) step(turn, selection, "billing");
@@ -615,42 +653,52 @@ class Session {
     const canStay = !changedChain && active && billingDecision(preset.billing, preset.costs[active]) !== "skip";
     const initialSelection = startingBackend(eligible, canStay ? active : undefined, limits, preset.autoReturn, tryPrimary, Date.now());
     const first = chain.indexOf(initialSelection);
-    const sourceSelection = this.state.lastSelection ?? oldWorker?.selection ?? primary;
-    let source = this.backend;
-    if (!source) {
-      const { cwd } = this.config;
-      const readSource = () => readControls(paseo, sourceSelection, cwd, this.selected.options);
+    const previousSelection = this.state.lastSelection ?? oldWorker?.selection;
+    const current = this.backend;
+    const preferred = current && (previousSelection || eligible.includes(current.selection))
+      ? current.selection : previousSelection ?? primary;
+    const { cwd } = this.config;
+    const readSource = async (selection: string) => {
+      const read = () => readControls(paseo, selection, cwd, this.selected.options);
       try {
-        source = await readSource();
+        return await read();
       } catch (error) {
-        if (signal.aborted) return "canceled";
-        if (!(error instanceof Error) || !/^OpenCode location .+ did not activate within \d+ms$/.test(error.message)) {
+        if (signal.aborted || !(error instanceof Error)
+          || !/^OpenCode location .+ did not activate within \d+ms$/.test(error.message)) {
           throw error;
         }
         // Paseo can retain a failed cold-start snapshot after the location can be opened.
         try {
-          await paseo.providers.refresh({ cwd, providers: [sourceSelection.split("/", 1)[0]] });
+          await paseo.providers.refresh({ cwd, providers: [selection.split("/", 1)[0]] });
         } catch {
-          if (signal.aborted) return "canceled";
           throw error;
         }
-        if (signal.aborted) return "canceled";
-        try {
-          source = await readSource();
-        } catch (retryError) {
-          if (signal.aborted) return "canceled";
-          throw retryError;
-        }
+        if (!signal.aborted) return read();
       }
-    }
+    };
+    let sourceError: unknown;
+    // A running chat keeps its permission source even if another provider uses the same mode ID.
+    let source = await readPermissionSource(previousSelection ? [] : eligible, preferred, this.selected.mode, async (selection) => {
+      if (signal.aborted) return undefined;
+      if (selection === current?.selection) return current;
+      try {
+        return await readSource(selection);
+      } catch (error) {
+        sourceError = error;
+        return undefined;
+      }
+    });
+    if (signal.aborted) return "canceled";
+    if (!source) throw sourceError ?? new Error("Could not read permission modes for this chain.");
+    this.normalizeLegacyDefault(source);
     const intent = {
       mode: this.selected.mode ?? source.defaultMode,
       thinking: this.selected.thinking ?? source.defaultThinking,
       options: { ...source.options, ...this.selected.options },
     };
-    if (signal.aborted) return "canceled";
-    if (intent.mode && source.modes.length && !source.modes.some(({ id }) => id === intent.mode)) {
-      throw new Error(`Choose a permission mode offered by ${source.label}.`);
+    const mustValidateMode = this.selected.mode !== undefined || source.modes.length > 0;
+    if (intent.mode && mustValidateMode && !source.modes.some(({ id }) => id === intent.mode)) {
+      throw new Error(`No available backend in this chain offers permission mode ${intent.mode}.`);
     }
     if (tryPrimary) await ownerAgent.setMetadata({ [handledPrimaryKey]: primaryRequest }).catch(() => {});
     let change: RouteChange | undefined;
