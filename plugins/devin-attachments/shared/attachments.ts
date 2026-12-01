@@ -16,7 +16,16 @@ export const attachmentInput = z.object({
 
 export type AttachmentInput = z.output<typeof attachmentInput>;
 
-const attachmentRequest = attachmentInput.extend({ settingsRevision: z.string() });
+export const sessionArtifactInput = z.object({
+  attachmentId: pathSegment,
+  orgId: attachmentInput.shape.orgId.unwrap(),
+  filename: pathSegment,
+});
+export type SessionArtifactInput = z.output<typeof sessionArtifactInput>;
+const attachmentRequest = z.union([
+  attachmentInput.extend({ settingsRevision: z.string() }),
+  sessionArtifactInput.extend({ settingsRevision: z.string() }),
+]);
 
 export const attachmentInfo = defineRpc({
   name: "attachment.info",

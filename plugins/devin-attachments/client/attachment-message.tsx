@@ -1,11 +1,12 @@
-import { useRpc, useSettings, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import { useAgent, useRpc, useSettings, useWorkspace, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Markdown } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { Text, View } from "react-native";
 import type { z } from "zod";
-import { attachmentBytes, attachmentInfo, type AttachmentInput } from "../shared/attachments";
+import { attachmentBytes, attachmentInfo, type AttachmentInput, type SessionArtifactInput } from "../shared/attachments";
 import { connectionSettings } from "../shared/settings";
+import { withWorkspaceSession, workspaceSession, workspaceSessionKey } from "../shared/workspace";
 import type { messageSchema } from "./message";
 import { AttachmentAnchor, AttachmentMedia, useAttachmentUrl } from "./web";
 
@@ -54,19 +55,21 @@ function AttachmentPreview({
   return <AttachmentMedia url={url} filename={filename} kind={kind} onError={() => setFailedUrl(url)} />;
 }
 
-function Attachment({
+export function Attachment({
   href,
   input,
   hostId,
   settingsRevision,
   settingsUnavailable,
+  hintedContentType,
   theme,
 }: {
   href: string;
-  input: AttachmentInput;
+  input: AttachmentInput | SessionArtifactInput;
   hostId: string;
   settingsRevision?: string;
-  settingsUnavailable: boolean;
+  settingsUnavailable?: boolean;
+  hintedContentType?: string;
   theme: MessageProps["theme"];
 }) {
   const getInfo = useRpc(attachmentInfo);
@@ -105,11 +108,16 @@ function Attachment({
       />
     );
   }
-  return <AttachmentPreview {...attachment.data} href={href} theme={theme} />;
+  const contentType = attachment.data.contentType === "application/octet-stream" && hintedContentType
+    ? hintedContentType : attachment.data.contentType;
+  return <AttachmentPreview {...attachment.data} contentType={contentType} href={href} theme={theme} />;
 }
 
-export function AttachmentMessage({ item, host, theme, layout }: MessageProps) {
+export function AttachmentMessage({ item, host, theme, layout, agentId }: MessageProps) {
   const settings = useSettings(connectionSettings);
+  const workspaceId = useAgent(agentId, (agent) => agent.workspace.id);
+  const linked = useWorkspace(workspaceId ?? "", (workspace) => workspace.metadata[workspaceSessionKey]);
+  const link = workspaceSession.safeParse(linked).data;
   return (
     <View style={{ gap: layout.compact ? 8 : 12, minWidth: 0 }}>
       {item.data.map((part, index) =>
@@ -118,7 +126,8 @@ export function AttachmentMessage({ item, host, theme, layout }: MessageProps) {
         ) : (
           <Attachment
             key={index}
-            {...part}
+            href={part.href}
+            input={withWorkspaceSession(part.input, link)}
             hostId={host.id}
             settingsRevision={settings.status === "ready" ? settings.revision : undefined}
             settingsUnavailable={settings.status === "error" || settings.status === "invalid"}

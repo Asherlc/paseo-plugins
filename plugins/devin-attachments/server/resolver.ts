@@ -1,5 +1,8 @@
 import { z } from "zod";
-import { attachmentInput, defaultAttachmentHost, pathSegment, type AttachmentInput } from "../shared/attachments";
+import {
+  attachmentInput, defaultAttachmentHost, pathSegment,
+  type AttachmentInput, type SessionArtifactInput,
+} from "../shared/attachments";
 import { attachmentHost, type ConnectionSettings } from "../shared/settings";
 
 const maxFileBytes = 64 * 1024 * 1024;
@@ -190,7 +193,27 @@ export function createResolver({
     }
   }
 
-  return async (input: AttachmentInput): Promise<Result> => {
+  function resolveCached(key: string, pendingKey: string, load: () => Promise<Result>): Promise<Result> {
+    const cached = cache.get(key);
+    if (cached) {
+      remember(key, cached);
+      return Promise.resolve(cached);
+    }
+
+    const active = pending.get(pendingKey);
+    if (active) return active;
+    const loading = load()
+      .then((result) => {
+        if ("bytes" in result) remember(key, result);
+        return result;
+      })
+      .catch(() => ({ error: "fetch failed" }))
+      .finally(() => pending.delete(pendingKey));
+    pending.set(pendingKey, loading);
+    return loading;
+  }
+
+  async function resolve(input: AttachmentInput): Promise<Result> {
     if (!attachmentHost.safeParse(host).success) return { error: "invalid attachment host" };
     const parsed = attachmentInput.safeParse({
       ...input,
@@ -200,23 +223,18 @@ export function createResolver({
     if (!parsed.success) return { error: "invalid attachment reference" };
     const { uuid, orgId, sessionId, filename } = parsed.data;
     const key = JSON.stringify([orgId, uuid]);
-    const cached = cache.get(key);
-    if (cached) {
-      remember(key, cached);
-      return cached;
-    }
+    return resolveCached(key, JSON.stringify([key, sessionId, filename]), () => download(parsed.data));
+  }
 
-    const pendingKey = JSON.stringify([key, sessionId, filename]);
-    const active = pending.get(pendingKey);
-    if (active) return active;
-    const loading = download(parsed.data)
-      .then((result) => {
-        if ("bytes" in result) remember(key, result);
-        return result;
-      })
-      .catch(() => ({ error: "fetch failed" }))
-      .finally(() => pending.delete(pendingKey));
-    pending.set(pendingKey, loading);
-    return loading;
-  };
+  async function resolveArtifact({ orgId, attachmentId, filename }: SessionArtifactInput): Promise<Result> {
+    if (!token) return { error: "auth required" };
+    const key = JSON.stringify([orgId, attachmentId]);
+    return resolveCached(key, JSON.stringify([key, filename]), () => getFile(
+      `${apiOrigin}/v3/organizations/${orgId}/attachments/${encodeURIComponent(attachmentId)}/${encodeURIComponent(filename)}`,
+      attachmentId,
+      filename,
+    ));
+  }
+
+  return { resolve, resolveArtifact };
 }

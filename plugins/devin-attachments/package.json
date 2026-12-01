@@ -1,7 +1,7 @@
 {
-  "name": "paseo-plugin-devin-attachments",
-  "version": "0.1.0",
-  "description": "Preview Devin attachments in Paseo chat.",
+  "name": "paseo-plugin-devin",
+  "version": "0.2.0",
+  "description": "Review Devin work and ask DeepWiki in Paseo.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -15,6 +15,7 @@
     "test": "tsx --test test/*.test.ts"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
     "mdast-util-from-markdown": "^2.0.3"
   },
   "devDependencies": {

@@ -32,11 +32,11 @@ Select a passage in a Markdown file and add the quote, line range, and your comm
 
 - [Markdown annotations documentation](plugins/markdown-annotations/README.md)
 
-### Devin attachments
+### Devin
 
-Preview Devin images and MP4s in Paseo assistant replies, and download other attachments.
+Review Devin recordings and live previews, ask DeepWiki about the workspace’s repository, and reuse Session Insights prompts. Devin attachment links still render in chat.
 
-- [Devin attachments documentation](plugins/devin-attachments/README.md)
+- [Devin documentation](plugins/devin-attachments/README.md)
 
 ## Development
 
