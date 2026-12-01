@@ -109,9 +109,7 @@ export function routePermissions(
   return mapped === null ? null : { mode, options: mapped };
 }
 
-// Explicit mappings are a fallback for turns the automatic router cannot map.
-// They require the BackendControls path, where selection and options are present,
-// so the destination keeps its own options instead of inheriting the source's.
+// Explicit mappings use destination defaults when automatic routing cannot find a match.
 export function resolveBackendPermissions(
   source: BackendControls, destination: BackendControls, desired: string | undefined,
   options: Options, mappings?: ModeMappings,
@@ -133,6 +131,15 @@ export function resolveBackendPermissions(
   // the mode is stale and the backend must be skipped.
   if (!destinationMode) return destination.modes.length ? null : { mode: undefined, options: destination.options };
   if (!destination.modes.some(({ id }) => id === destinationMode)) return null;
+  if (
+    (source.id === "cursor" || source.family === "cursor") &&
+    destination.family === "opencode" &&
+    destinationMode !== "plan" &&
+    destination.controls.some((control) => control.type === "toggle" && control.key === "auto_accept") &&
+    typeof options.auto_accept === "boolean"
+  ) {
+    return { mode: destinationMode, options: { ...destination.options, auto_accept: options.auto_accept } };
+  }
   return { mode: destinationMode, options: destination.options };
 }
 
