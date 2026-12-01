@@ -40,7 +40,7 @@ Review Devin recordings and live previews, ask DeepWiki about the workspace’s 
 
 ## Development
 
-Packages are installed and tested independently, each with its own lockfile and checks. Cheapskate releases and Devices marketplace submissions require changes in their own package directory or the repository-level `shared/` directory.
+Packages are installed and tested independently, each with its own lockfile and checks. Cheapskate releases require changes in its package directory or the repository-level `shared/` directory.
 
 For Cheapskate:
 
@@ -61,3 +61,9 @@ npm test
 ```
 
 Cheapskate, Devices, and Storybook have independent CI workflows. Cheapskate's workflow also publishes its patch releases. [Cheapskate workflow](.github/workflows/release.yml) · [Devices workflow](.github/workflows/devices.yml) · [Storybook workflow](.github/workflows/storybook.yml)
+
+## Marketplace
+
+The Marketplace workflow discovers plugins under `plugins/*/paseo-plugin.json` on `main`, checks new or changed revisions, and submits them to the Paseo registry. Cheapskate follows its tagged GitHub releases. Paseo reviews submitted revisions before listing them.
+
+Use the workflow’s **Run workflow** button with **Check what would be submitted** enabled to check the candidates without posting an issue. See the run log for submission links and package-check failures. [Marketplace workflow](.github/workflows/marketplace.yml)

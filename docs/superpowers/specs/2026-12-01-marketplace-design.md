@@ -4,9 +4,9 @@ Submit every plugin in this repository to the Paseo Marketplace. The first run c
 
 ## Workflow
 
-Use one GitHub Actions workflow triggered by pushes to `main` and by manual dispatch on `main`. Discover every `plugins/*/paseo-plugin.json` at the run’s source revision. Serialize submission runs so two jobs cannot post the same candidate in parallel. Compute the current source for each plugin from its own files and the repository-level `shared/` directory, which the existing workflows already treat as a common dependency.
+Use one GitHub Actions workflow triggered by pushes to `main`, by manual dispatch on `main`, and by pull requests that edit the publisher. Manual dispatch supports a dry-run input. Pull requests run publisher tests with read-only permissions. Discover every `plugins/*/paseo-plugin.json` at the run’s source revision. Serialize submission runs so two jobs cannot post the same candidate in parallel. Compute the current source for each plugin from its own files and the repository-level `shared/` directory, which the existing workflows already treat as a common dependency.
 
-Cheapskate follows its completed GitHub releases. Its existing release job creates a tag at a version-bump commit marked `[skip ci]`. Normal Marketplace discovery can backfill from the latest reachable release tag, and the release workflow invokes the same Marketplace workflow with its new pinned revision after a successful release.
+Cheapskate follows its completed GitHub releases. Its existing release job creates a tag at a version-bump commit marked `[skip ci]`. Normal Marketplace discovery can backfill from the latest reachable release tag, and the release workflow invokes the same Marketplace workflow with its new pinned revision after a successful release. Both triggers check the full repository so a run that replaces a pending run still checks all plugins.
 
 Reuse the existing `MARKETPLACE_TOKEN` and the registry’s GitHub intake. Limit that token to the step that posts the issues. Validate the candidate and run its existing package checks before submitting it. Report checks and submissions per plugin so a problem in one package can be followed up independently.
 

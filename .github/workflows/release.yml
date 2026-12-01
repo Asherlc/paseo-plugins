@@ -97,52 +97,12 @@ jobs:
 
   marketplace:
     needs: release
-    if: needs.release.outputs.tag != ''
-    runs-on: ubuntu-latest
-    steps:
-      - name: Submit the released revision to the Paseo marketplace
-        env:
-          GH_TOKEN: ${{ secrets.MARKETPLACE_TOKEN }}
-          GH_REPO: getpaseo/plugins
-          SOURCE_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.release.outputs.tag }}
-          RELEASE_COMMIT: ${{ needs.release.outputs.commit }}
-        run: |
-          set -euo pipefail
-          if [ -z "$GH_TOKEN" ]; then
-            echo '::error::Set the MARKETPLACE_TOKEN repository secret to a GitHub personal access token with public_repo scope. Then rerun failed jobs; the release already exists.'
-            exit 1
-          fi
-
-          title="Cheapskate $RELEASE_TAG marketplace update"
-          existing=$(gh issue list --state all --search "$title in:title" \
-            --json title,url --jq ".[] | select(.title == \"$title\") | .url")
-          if [ -n "$existing" ]; then
-            echo "Already submitted: $existing"
-            exit 0
-          fi
-
-          cat > "$RUNNER_TEMP/submission.md" <<EOF
-          ### Source
-
-          https://github.com/$SOURCE_REPO/tree/$RELEASE_COMMIT/plugins/cheapskate
-
-          Update the existing asherlc/cheapskate listing to $RELEASE_TAG.
-          Release: https://github.com/$SOURCE_REPO/releases/tag/$RELEASE_TAG
-
-          CI passed typechecking, tests, and the package dry run for the source revision.
-          The release commit changes only the package version and lockfile.
-
-          Settings screenshot:
-          https://raw.githubusercontent.com/$SOURCE_REPO/$RELEASE_COMMIT/plugins/cheapskate/assets/settings.png
-
-          Fallback screenshot (simulated quota failure):
-          https://raw.githubusercontent.com/$SOURCE_REPO/$RELEASE_COMMIT/plugins/cheapskate/assets/fallback.png
-
-          ### Categories
-
-          - [x] Providers
-          EOF
-
-          # Registry intake recognizes the Source section and adds its submission label.
-          gh issue create --title "$title" --body-file "$RUNNER_TEMP/submission.md"
+    if: needs.release.outputs.commit != ''
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/marketplace.yml
+    with:
+      release_commit: ${{ needs.release.outputs.commit }}
+    secrets:
+      MARKETPLACE_TOKEN: ${{ secrets.MARKETPLACE_TOKEN }}
