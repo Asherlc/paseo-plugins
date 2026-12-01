@@ -32,6 +32,12 @@ Select a passage in a Markdown file and add the quote, line range, and your comm
 
 - [Markdown annotations documentation](plugins/markdown-annotations/README.md)
 
+### Devin attachments
+
+Preview Devin images and MP4s in Paseo assistant replies, and download other attachments.
+
+- [Devin attachments documentation](plugins/devin-attachments/README.md)
+
 ## Development
 
 Packages are installed and tested independently, each with its own lockfile and checks. Cheapskate releases and Devices marketplace submissions require changes in their own package directory or the repository-level `shared/` directory.
