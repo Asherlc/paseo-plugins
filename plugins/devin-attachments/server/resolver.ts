@@ -1,12 +1,12 @@
 import { z } from "zod";
 import { attachmentInput, defaultAttachmentHost, pathSegment, type AttachmentInput } from "../shared/attachments";
+import { attachmentHost, type ConnectionSettings } from "../shared/settings";
 
 const maxFileBytes = 64 * 1024 * 1024;
 const maxCacheBytes = 128 * 1024 * 1024;
 const maxCacheEntries = 128;
 const apiOrigin = "https://api.devin.ai";
 const defaultMimeType = "application/octet-stream";
-const dnsHost = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 const redirectCodes = new Set([301, 302, 303, 307, 308]);
 const sessionAttachment = z.object({
   attachment_id: pathSegment,
@@ -71,16 +71,16 @@ async function readBytes(response: Response): Promise<Uint8Array | Failure> {
 }
 
 export function createResolver({
-  env = process.env,
+  config = {},
   request = fetch,
-}: { env?: NodeJS.ProcessEnv; request?: typeof fetch } = {}) {
+}: { config?: Partial<ConnectionSettings>; request?: typeof fetch } = {}) {
   const cache = new Map<string, Attachment>();
   const pending = new Map<string, Promise<Result>>();
   let cachedBytes = 0;
-  const token = env.DEVIN_API_KEY?.trim() || env.DEVIN_API_TOKEN?.trim();
-  const host = env.DEVIN_ATTACHMENT_HOST?.trim().toLowerCase() || defaultAttachmentHost;
-  const orgDefault = env.DEVIN_ORG_ID?.trim() || undefined;
-  const sessionDefault = env.DEVIN_SESSION_ID?.trim() || undefined;
+  const token = config.token?.trim();
+  const host = config.host?.trim().toLowerCase() || defaultAttachmentHost;
+  const orgDefault = config.orgId?.trim() || undefined;
+  const sessionDefault = config.sessionId?.trim() || undefined;
 
   async function getFile(initialUrl: string, uuid: string, filename?: string): Promise<Result> {
     try {
@@ -191,7 +191,7 @@ export function createResolver({
   }
 
   return async (input: AttachmentInput): Promise<Result> => {
-    if (!dnsHost.test(host) || host === "api.devin.ai") return { error: "invalid attachment host" };
+    if (!attachmentHost.safeParse(host).success) return { error: "invalid attachment host" };
     const parsed = attachmentInput.safeParse({
       ...input,
       orgId: input.orgId ?? orgDefault,

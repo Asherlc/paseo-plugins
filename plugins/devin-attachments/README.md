@@ -14,11 +14,14 @@ Preview Devin attachment links in completed assistant replies on Paseo Desktop a
 
    For a Git installation, use `paseo plugin install git:Asherlc/paseo-plugins:plugins/devin-attachments` with `--ref` set to the branch or commit that contains the plugin if needed.
 
-2. Set `DEVIN_API_KEY` in the environment used to start the **Paseo daemon**. `DEVIN_API_TOKEN` is also accepted. Use a Devin v3 service-user API key or personal access token with the organization’s `ViewOrgSessions` permission for downloads. A shell opened after the desktop-managed daemon starts has its own environment. Start the service with the variables set in its launch environment. [Devin authentication](https://docs.devin.ai/api-reference/authentication) · [Download permissions](https://docs.devin.ai/api-reference/v3/attachments/get-organizations-attachments.md)
+2. In Paseo, open **Settings → Plugins**, select the host, and open the settings gear for **Devin attachments**. Fill in the connection fields and select **Save**.
 
-3. Set `DEVIN_ATTACHMENT_HOST` to your Devin web hostname, without a scheme or path. It defaults to `amplitude.devinenterprise.com`. Set `DEVIN_ORG_ID` if you use HTTPS links on their own. A `devin:///attachments_private/<org_id>/<uuid>` link carries its organization ID.
+   - **Devin API token** accepts a Devin v3 service-user key or personal access token with the organization’s `ViewOrgSessions` permission. To replace it, enter the new token and save. To remove it, select **Clear**, then **Save**. [Devin authentication](https://docs.devin.ai/api-reference/authentication) · [Download permissions](https://docs.devin.ai/api-reference/v3/attachments/get-organizations-attachments.md)
+   - **Attachment hostname** is your Devin web hostname. The default is `amplitude.devinenterprise.com`.
+   - **Default organization ID** supplies the organization for standalone HTTPS links. A `devin:///attachments_private/<org_id>/<uuid>` link supplies its own organization ID.
+   - **Default session ID** supplies the source session’s `devin-…` ID for attachment lookups. A matching HTTPS attachment link or a Devin session link in the same reply also supplies the context for a bare `devin://` link.
 
-4. For a bare `devin://` link, include a matching Devin HTTPS attachment link or a Devin session link in the same assistant reply. You can also set `DEVIN_SESSION_ID` to the source session’s `devin-…` ID if you primarily preview files from one session. The v3 session attachment list needs that ID, and the v3 download needs the filename.
+Paseo saves these settings in host-side JSON and shares them with clients authorized to manage the daemon. The token entry is masked. Changes take effect when you save. If you used an environment variable in an earlier version, enter the token once in this screen.
 
 ## Resolution order
 

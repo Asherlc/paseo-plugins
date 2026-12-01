@@ -1,10 +1,11 @@
-import { useRpc, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import { useRpc, useSettings, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Markdown } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { Text, View } from "react-native";
 import type { z } from "zod";
 import { attachmentBytes, attachmentInfo, type AttachmentInput } from "../shared/attachments";
+import { connectionSettings } from "../shared/settings";
 import type { messageSchema } from "./message";
 import { AttachmentAnchor, AttachmentMedia, useAttachmentUrl } from "./web";
 
@@ -57,23 +58,30 @@ function Attachment({
   href,
   input,
   hostId,
+  settingsRevision,
+  settingsUnavailable,
   theme,
 }: {
   href: string;
   input: AttachmentInput;
   hostId: string;
+  settingsRevision?: string;
+  settingsUnavailable: boolean;
   theme: MessageProps["theme"];
 }) {
   const getInfo = useRpc(attachmentInfo);
   const getBytes = useRpc(attachmentBytes);
   const attachment = useQuery({
-    queryKey: ["devin-attachments", hostId, input],
+    queryKey: ["devin-attachments", hostId, settingsRevision, input],
+    enabled: settingsRevision !== undefined,
     async queryFn() {
-      const info = await getInfo(input).catch(() => {
+      if (settingsRevision === undefined) throw new Error("Devin settings unavailable");
+      const request = { ...input, settingsRevision };
+      const info = await getInfo(request).catch(() => {
         throw new Error("fetch failed");
       });
       if ("error" in info) throw new Error(info.error);
-      const bytes = await getBytes(input).catch(() => {
+      const bytes = await getBytes(request).catch(() => {
         throw new Error("fetch failed");
       });
       return { ...info, bytes };
@@ -82,6 +90,9 @@ function Attachment({
     gcTime: 30_000,
     retry: false,
   });
+  if (settingsUnavailable) {
+    return <OriginalLink href={href} reason="Devin settings unavailable" theme={theme} />;
+  }
   if (attachment.isPending) {
     return <Text style={{ color: theme.colors.foregroundMuted }}>Loading Devin attachment…</Text>;
   }
@@ -98,13 +109,21 @@ function Attachment({
 }
 
 export function AttachmentMessage({ item, host, theme, layout }: MessageProps) {
+  const settings = useSettings(connectionSettings);
   return (
     <View style={{ gap: layout.compact ? 8 : 12, minWidth: 0 }}>
       {item.data.map((part, index) =>
         "markdown" in part ? (
           <Markdown key={index}>{part.markdown}</Markdown>
         ) : (
-          <Attachment key={index} {...part} hostId={host.id} theme={theme} />
+          <Attachment
+            key={index}
+            {...part}
+            hostId={host.id}
+            settingsRevision={settings.status === "ready" ? settings.revision : undefined}
+            settingsUnavailable={settings.status === "error" || settings.status === "invalid"}
+            theme={theme}
+          />
         ),
       )}
     </View>

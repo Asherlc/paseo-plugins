@@ -1,10 +1,17 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { Platform } from "react-native";
 import { AttachmentMessage } from "./client/attachment-message";
+import { ConnectionSettingsScreen } from "./client/connection-settings";
 import { attachmentMessage, messageSchema } from "./client/message";
 
 export default function contribute(client: PluginClientContext) {
-  if (Platform.OS !== "web") return () => {};
+  const removeSettings = client.addSettingsScreen({
+    id: "connection",
+    title: "Devin attachments",
+    icon: "Paperclip",
+    Component: ConnectionSettingsScreen,
+  });
+  if (Platform.OS !== "web") return removeSettings;
 
   const removeRenderer = client.addTimelineRenderer({
     kind: "attachment-message",
@@ -27,5 +34,6 @@ export default function contribute(client: PluginClientContext) {
   return () => {
     removeTransformer();
     removeRenderer();
+    removeSettings();
   };
 }

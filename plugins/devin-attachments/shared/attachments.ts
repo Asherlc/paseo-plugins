@@ -16,9 +16,11 @@ export const attachmentInput = z.object({
 
 export type AttachmentInput = z.output<typeof attachmentInput>;
 
+const attachmentRequest = attachmentInput.extend({ settingsRevision: z.string() });
+
 export const attachmentInfo = defineRpc({
   name: "attachment.info",
-  input: attachmentInput,
+  input: attachmentRequest,
   output: z.union([
     z.object({ filename: z.string(), contentType: z.string() }),
     z.object({ error: z.string() }),
@@ -27,6 +29,6 @@ export const attachmentInfo = defineRpc({
 
 export const attachmentBytes = defineRpc({
   name: "attachment.bytes",
-  input: attachmentInput,
+  input: attachmentRequest,
   output: z.instanceof(Uint8Array),
 });
