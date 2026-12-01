@@ -30,17 +30,13 @@ def source_url(repository, path, revision):
     return f"https://github.com/{repository}/tree/{revision}/{path}"
 
 
-def registry_issues(repository):
-    owner = repository.split("/")[0].lower()
-    submitter = (os.environ.get("MARKETPLACE_SUBMITTER") or owner).lower()
-    for author in sorted({owner, submitter}):
-        pages = json.loads(run(
-            "gh", "api", "--paginate", "--slurp", "-X", "GET",
-            f"repos/{REGISTRY}/issues", "-f", f"creator={author}",
-            "-f", "state=all", "-F", "per_page=100",
-        ))
-        for page in pages:
-            yield from page
+def registry_issues():
+    pages = json.loads(run(
+        "gh", "api", "--paginate", "--slurp",
+        f"repos/{REGISTRY}/issues?state=all&per_page=100",
+    ))
+    for page in pages:
+        yield from page
 
 
 def source_history(repository, issues):
@@ -113,7 +109,7 @@ def candidates(repository, release_commit=None):
     if release_commit and release_commit != release:
         print("Checking the latest tagged Cheapskate release instead of the supplied revision.")
 
-    history = source_history(repository, registry_issues(repository))
+    history = source_history(repository, registry_issues())
     selected = []
     manifests = git("ls-files", "--", f"plugins/*/{MANIFEST}").splitlines()
     for manifest in manifests:
@@ -194,7 +190,7 @@ def still_current(path, revision, current):
 
 
 def submit(repository, checked):
-    history = source_history(repository, registry_issues(repository))
+    history = source_history(repository, registry_issues())
     head = git("rev-parse", "origin/main")
     release = release_revision(repository, head)
     failed = False

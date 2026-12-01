@@ -58,7 +58,6 @@ jobs:
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          MARKETPLACE_SUBMITTER: ${{ vars.MARKETPLACE_SUBMITTER }}
           RELEASE_COMMIT: ${{ inputs.release_commit }}
         run: |
           set -euo pipefail
@@ -116,7 +115,6 @@ jobs:
       - name: Submit checked revisions
         env:
           GH_TOKEN: ${{ secrets.MARKETPLACE_TOKEN }}
-          MARKETPLACE_SUBMITTER: ${{ vars.MARKETPLACE_SUBMITTER }}
         run: |
           if [ -z "$GH_TOKEN" ]; then
             echo '::error::Set the MARKETPLACE_TOKEN repository secret to a GitHub token with public_repo access.'

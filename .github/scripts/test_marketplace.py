@@ -1,7 +1,11 @@
+import json
 import unittest
 from unittest.mock import patch
 
-from marketplace import candidates, check_results, eligible, source_history, source_url, still_current
+from marketplace import (
+    candidates, check_results, eligible, registry_issues, release_revision,
+    source_history, source_url, still_current,
+)
 
 
 REPO = "Asherlc/paseo-plugins"
@@ -12,6 +16,21 @@ THIRD = "c" * 40
 
 
 class CandidateTests(unittest.TestCase):
+    @patch("marketplace.run")
+    def test_recognizes_an_exact_submission_from_a_previous_account(self, run):
+        run.return_value = json.dumps([[
+            {"number": 1, "user": {"login": "previous"}, "body": f"### Source\n\n{source_url(REPO, PATH, FIRST)}"},
+        ]])
+        self.assertEqual(source_history(REPO, registry_issues()), {PATH: [FIRST]})
+        self.assertFalse(any(arg.startswith("creator=") for arg in run.call_args.args))
+
+    @patch("marketplace.run", return_value='[{"tagName": "v1.0"}]')
+    @patch("marketplace.git")
+    def test_skips_tags_without_a_completed_release(self, git, _run):
+        git.side_effect = ["v2.0\nv1.0", FIRST]
+        self.assertEqual(release_revision(REPO, SECOND), FIRST)
+        git.assert_called_with("rev-parse", "refs/tags/v1.0^{commit}")
+
     def test_source_history_is_scoped_and_ordered(self):
         issues = [
             {"number": 1, "body": f"### Source\n\n{source_url(REPO, PATH, FIRST)}"},

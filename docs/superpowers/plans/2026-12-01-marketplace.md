@@ -28,5 +28,6 @@
 
 - [ ] Add `.github/workflows/marketplace.yml` with a dry-run dispatch option, serialized default-branch runs, and a reusable release invocation. Keep dependency installs and package checks outside credential-bearing steps.
 - [ ] Route the Cheapskate release job into the shared workflow, and remove the Devices-only Marketplace job. Preserve each plugin’s existing checks and release behavior.
-- [ ] Verify with `actionlint`, run the candidate planner against the live registry, and document the workflow.
+- [ ] Verify with `actionlint`, then run the same candidate planner and package checks against the live registry locally before the first merge. GitHub enables manual dispatch after the workflow exists on its default branch.
 - [ ] Open and merge the Marketplace PR. Monitor its first run, then verify the registry issue or existing listing for every current plugin.
+- [ ] Prepare sample-data screenshots for the visual plugins that need media. Report listings awaiting review or media.
