@@ -69,7 +69,7 @@ jobs:
           printf 'candidates=%s\nsource=%s\n' "$(cat "$RUNNER_TEMP/marketplace-plan.json")" "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   check:
-    name: Check ${{ matrix.candidate.path }}
+    name: Check ${{ matrix.candidate.path }} @ ${{ matrix.candidate.revision }}
     needs: plan
     if: needs.plan.outputs.candidates != '[]'
     runs-on: ubuntu-latest
@@ -109,7 +109,7 @@ jobs:
           PLANNED: ${{ needs.plan.outputs.candidates }}
         run: |
           printf '%s\n' "$PLANNED" > "$RUNNER_TEMP/marketplace-plan.json"
-          gh api --paginate --slurp -X GET "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" -F per_page=100 > "$RUNNER_TEMP/marketplace-jobs.json"
+          gh api --paginate --slurp -X GET "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" -f filter=all -F per_page=100 > "$RUNNER_TEMP/marketplace-jobs.json"
           python3 -B .github/scripts/marketplace.py collect "$RUNNER_TEMP/marketplace-plan.json" "$RUNNER_TEMP/marketplace-jobs.json" "$RUNNER_TEMP/marketplace-checked.json"
           git fetch --tags origin refs/heads/main:refs/remotes/origin/main
       - name: Submit checked revisions

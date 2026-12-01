@@ -179,7 +179,7 @@ def check_results(planned, jobs):
         job["name"].split(" / ")[-1]
         for job in jobs if job.get("conclusion") == "success"
     }
-    return [item for item in planned if f"Check {item['path']}" in passed]
+    return [item for item in planned if f"Check {item['path']} @ {item['revision']}" in passed]
 
 
 def still_current(path, revision, current):
