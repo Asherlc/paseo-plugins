@@ -119,26 +119,23 @@ def candidates(repository, release_commit=None):
         revision = release if path == RELEASE_PLUGIN else head
         if not revision:
             continue
-        try:
-            config = json.loads(git("show", f"{revision}:{manifest}"))
-            plugin_id = config.get("id", "")
-            if not isinstance(plugin_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", plugin_id):
-                raise ValueError("Invalid plugin ID")
-            submissions = history.get(path, [])
-            approved = None if submissions else approved_revision(repository, path, plugin_id)
-            if eligible(path, revision, submissions, approved):
-                selected.append({
-                    "name": config.get("name") or plugin_id,
-                    "description": " ".join(config.get("description", "").split()),
-                    "path": path,
-                    "revision": revision,
-                    "source": source_url(repository, path, revision),
-                })
-                print(f"Candidate: {path} at {revision}")
-            else:
-                print(f"Already submitted or unchanged: {path}")
-        except (AttributeError, TypeError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
-            print(f"::error::Cannot plan {path}: {error}")
+        config = json.loads(git("show", f"{revision}:{manifest}"))
+        plugin_id = config.get("id", "")
+        if not isinstance(plugin_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", plugin_id):
+            raise ValueError(f"Invalid plugin ID in {manifest}")
+        submissions = history.get(path, [])
+        approved = None if submissions else approved_revision(repository, path, plugin_id)
+        if eligible(path, revision, submissions, approved):
+            selected.append({
+                "name": config.get("name") or plugin_id,
+                "description": " ".join(config.get("description", "").split()),
+                "path": path,
+                "revision": revision,
+                "source": source_url(repository, path, revision),
+            })
+            print(f"Candidate: {path} at {revision}")
+        else:
+            print(f"Already submitted or unchanged: {path}")
     return selected
 
 

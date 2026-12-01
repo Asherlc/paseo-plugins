@@ -76,6 +76,14 @@ class CandidateTests(unittest.TestCase):
             [("plugins/cheapskate", SECOND), (PATH, THIRD)],
         )
 
+    @patch("marketplace.approved_revision", side_effect=RuntimeError("Registry unavailable"))
+    @patch("marketplace.registry_issues", return_value=[])
+    @patch("marketplace.release_revision", return_value=None)
+    @patch("marketplace.git", side_effect=[FIRST, f"{PATH}/paseo-plugin.json", '{"id": "example"}'])
+    def test_planning_fails_if_a_registry_pin_cannot_be_verified(self, _git, _release, _issues, _pin):
+        with self.assertRaisesRegex(RuntimeError, "Registry unavailable"):
+            candidates(REPO)
+
     def test_only_successful_candidate_jobs_supply_their_plan_entries(self):
         planned = [{"path": PATH}, {"path": "plugins/failed"}]
         jobs = [
