@@ -1,0 +1,163 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { PROVIDER_PROTOCOL_VERSION, type ProviderEvent } from "@getpaseo/plugin/server/provider";
+import type { PaseoApi } from "../server/backend.ts";
+import { createProvider, ownerEnvKey } from "../server/provider.ts";
+import { chainSettings } from "../shared/settings.ts";
+
+test("a live mode change keeps the turn running and carries the new mode into fallback", { timeout: 5000 }, async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "cheapskate-live-mode-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(async () => {
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  });
+
+  const ownerId = "owner-live-mode";
+  const owner = {
+    agent: { workspaceId: "workspace", metadata: {} },
+    refresh: async () => owner,
+    setMetadata: async () => {},
+    timeline: { append: async () => {} },
+  };
+  type BackendEvent = { event:
+    | { type: "turn_started" | "turn_completed"; turnId: string }
+    | { type: "turn_failed"; turnId: string; error: string; code: string } };
+  const launches: { id: string; provider: string; mode?: string }[] = [];
+  const messages: string[] = [];
+  let workerId: string;
+  let nativeMode = "build";
+  let failModeChange = true;
+  let archives = 0;
+  let holdModeChange: PromiseWithResolvers<void> | undefined;
+  const modeChangeStarted = Promise.withResolvers<void>();
+  let turnStarted = Promise.withResolvers<(fail?: boolean) => void>();
+  const backend = {
+    get runtimeInfo() { return { modeId: nativeMode }; },
+    refresh: async () => ({}),
+    archive: async () => { archives++; },
+    timeline: {
+      subscribe(callback: (event: BackendEvent) => void) {
+        listener = callback;
+        return Object.assign(() => {}, { ready: Promise.resolve() });
+      },
+    },
+    async send(text: string) {
+      messages.push(text);
+      const turnId = String(messages.length);
+      listener({ event: { type: "turn_started", turnId } });
+      if (launches.at(-1)?.provider === "local/backup") {
+        listener({ event: { type: "turn_completed", turnId } });
+      } else {
+        turnStarted.resolve((fail) => listener({ event: fail
+          ? { type: "turn_failed", turnId, error: "Rate limited", code: "429" }
+          : { type: "turn_completed", turnId } }));
+      }
+    },
+  };
+  let listener: (event: BackendEvent) => void;
+  const paseo = {
+    agents: { ref: (id: string) => id === ownerId ? owner : backend },
+    config: { get: async () => ({ config: {} }) },
+    providers: {
+      listModels: async () => ({ models: [{ id: "local", label: "Local" }, { id: "backup", label: "Backup" }] }),
+      listModes: async () => ({ modes: [{ id: "build", label: "Build" }, { id: "plan", label: "Plan" }] }),
+      listControls: async () => ({ options: {} }),
+      snapshot: async () => ({ entries: [] }),
+    },
+    workspaces: { ref: () => ({ agents: {
+      async create({ agentId, config }: { agentId: string; config: { provider: string; modeId?: string } }) {
+        launches.push({ id: agentId, provider: config.provider, mode: config.modeId });
+        workerId = agentId;
+        nativeMode = config.modeId ?? "build";
+        return Object.assign(backend, { id: agentId });
+      },
+    } }) },
+  } as unknown as PaseoApi;
+  const dependencies = {
+    getPaseo: () => paseo,
+    getPresets: async () => [{
+      id: "cheapskate", name: "Cheapskate", ...chainSettings.parse({ chain: "local/local\nlocal/backup" }),
+    }],
+    async setBackendMode(id: string, mode: string) {
+      assert.equal(id, workerId);
+      if (failModeChange) throw new Error("Backend refused mode change.");
+      if (holdModeChange) {
+        modeChangeStarted.resolve();
+        await holdModeChange.promise;
+      }
+      nativeMode = mode;
+    },
+  };
+  const connection = await createProvider(dependencies)
+    .connect({ versions: [PROVIDER_PROTOCOL_VERSION], capabilities: [] });
+  const events: ProviderEvent[] = [];
+  let finished = Promise.withResolvers<string>();
+  connection.onEvent((event) => {
+    events.push(event);
+    if (event.type === "session.turn" && event.state !== "started") finished.resolve(event.state);
+  });
+  const configure = (requestId: string, mode = "plan") => connection.send({
+    type: "session.configure", sessionId: "session", requestId, changes: { mode },
+  });
+  const prompt = (id: string) => connection.send({
+    type: "session.prompt", sessionId: "session",
+    prompt: { clientMessageId: id, delivery: "auto", input: { type: "message", content: [{ type: "text", text: id }] } },
+  });
+  try {
+    await connection.send({
+      type: "session.open", requestId: "open", sessionId: "session", history: "skip",
+      config: { cwd: home, env: { [ownerEnvKey]: ownerId }, mcpServers: {}, model: "cheapskate",
+        mode: "build", persist: true, settings: {}, providerOptions: {} },
+    });
+    await prompt("first");
+    const complete = await turnStarted.promise;
+    await configure("refused");
+    assert.deepEqual(events.find((event) => event.type === "request.failed" && event.requestId === "refused"),
+      { type: "request.failed", requestId: "refused", error: { message: "Backend refused mode change." } });
+    assert.equal(events.findLast((event) => event.type === "session.config")?.config.mode, "build");
+
+    failModeChange = false;
+    await configure("apply");
+    assert.deepEqual(events.find((event) => "requestId" in event && event.requestId === "apply"),
+      { type: "request.completed", requestId: "apply" });
+    assert.equal(events.findLast((event) => event.type === "session.config")?.config.mode, "plan");
+    assert.equal(events.filter((event) => event.type === "session.turn").length, 1);
+    complete();
+    assert.equal(await finished.promise, "completed");
+
+    turnStarted = Promise.withResolvers();
+    finished = Promise.withResolvers();
+    await prompt("second");
+    (await turnStarted.promise)();
+    assert.equal(await finished.promise, "completed");
+    assert.equal(launches.length, 1);
+    assert.equal(messages.length, 2);
+
+    turnStarted = Promise.withResolvers();
+    finished = Promise.withResolvers();
+    await prompt("third");
+    const fail = await turnStarted.promise;
+    holdModeChange = Promise.withResolvers();
+    const switchDuringFailure = configure("during-failure", "build");
+    await modeChangeStarted.promise;
+    fail(true);
+    await new Promise<void>(setImmediate);
+    assert.equal(archives, 0, "fallback waits for the mode change before retiring its backend");
+    holdModeChange.resolve();
+    await switchDuringFailure;
+    assert.equal(await finished.promise, "completed");
+    assert.deepEqual(launches.map(({ provider, mode }) => ({ provider, mode })), [
+      { provider: "local/local", mode: "build" },
+      { provider: "local/backup", mode: "build" },
+    ]);
+  } finally {
+    holdModeChange?.resolve();
+    await connection.close();
+  }
+});
