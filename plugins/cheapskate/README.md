@@ -28,7 +28,7 @@ Use **Add chain** to give another route its own name, backends, and routing poli
 
 ## Composer controls
 
-Cheapskate shows the primary backend's thinking levels, permission modes, and provider controls in a draft. A running chat shows the controls of its active backend. Changes apply to the next turn. If changing a setting requires a new backing session, Cheapskate passes it the recent context and continues in the same chat.
+Cheapskate shows the primary backend's thinking levels, permission modes, and provider controls in a draft. A running chat shows the controls of its active backend. You can change the permission mode while a backend is responding. Cheapskate keeps the turn running and asks the backend to switch modes through the host's Paseo CLI. The provider determines when the change takes effect. For Codex, it applies on the next turn. Other controls can be changed between turns. If a setting requires a new backing session, Cheapskate passes it the recent context and continues in the same chat.
 
 Select the backend name next to the composer to see the reason for the latest switch. **Try primary again** queues the first choice for the next message. Cheapskate checks permission compatibility and runs the ordinary fallback chain if that backend still hits a limit.
 
