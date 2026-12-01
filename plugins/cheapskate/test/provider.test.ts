@@ -56,6 +56,63 @@ test("a profile lookup can discover OpenCode Auto-accept before an agent exists"
   }
 });
 
+test("the catalog offers native modes from eligible fallbacks without changing the default", async () => {
+  const modes: Record<string, { id: string; label: string; isUnattended?: boolean }[]> = {
+    cursor: [{ id: "agent", label: "Agent" }, { id: "plan", label: "Cursor Plan" }],
+    opencode: [{ id: "build", label: "Build", isUnattended: true }, { id: "plan", label: "OpenCode Plan" }],
+    named: [{ id: "named-build", label: "Named Build", isUnattended: true }],
+    codex: [{ id: "full-access", label: "Full Access" }],
+  };
+  const paseo = {
+    config: { get: async () => ({ config: {} }) },
+    providers: {
+      listModels: async () => ({ models: [{ id: "default", label: "Auto" }] }),
+      listModes: async (provider: string) => ({ modes: modes[provider] }),
+      listControls: async () => ({}),
+      snapshot: async () => ({ entries: [{ provider: "cursor", defaultModeId: "agent" }] }),
+    },
+  } as unknown as PaseoApi;
+  const provider = createProvider({ getPaseo: () => paseo, getPresets: async () => [{
+    id: "cheapskate", name: "Cheapskate", ...chainSettings.parse({
+      chain: "cursor/default\nopencode/free\ncodex/paid",
+      billing: "free-only", costs: { "cursor/default": "free", "opencode/free": "free", "codex/paid": "paid" },
+    }),
+  }, { id: "chain-named", name: "Named", ...chainSettings.parse({ chain: "named/default" }) }] });
+  const connection = await provider.connect({ versions: [PROVIDER_PROTOCOL_VERSION], capabilities: [] });
+  const events: ProviderEvent[] = [];
+  connection.onEvent((event) => events.push(event));
+  try {
+    await connection.send({ type: "catalog", requestId: "catalog" });
+    const catalog = events.find((event) => event.type === "catalog")?.catalog;
+    assert.equal(catalog?.defaultMode, "agent");
+    assert.deepEqual(catalog?.modes?.map(({ id, label }) => [id, label]), [
+      ["agent", "Agent"], ["plan", "Cursor Plan"], ["named-build", "Named Build"], ["build", "Build"],
+    ]);
+    assert.notEqual(catalog?.modes?.find(({ id }) => id === "build")?.isUnattended, true);
+    assert.notEqual(catalog?.modes?.find(({ id }) => id === "named-build")?.isUnattended, true);
+  } finally {
+    await connection.close();
+  }
+});
+
+test("an explicit OpenCode build mode skips an incompatible Cursor primary", { timeout: 5000 }, (t) =>
+  assertCursorRouting(t, { lastChunk: null, fallsThrough: false, requestedMode: "build" }));
+
+test("an explicit OpenCode build mode honors a saved mapping to the Cursor primary", { timeout: 5000 }, (t) =>
+  assertCursorRouting(t, { lastChunk: null, fallsThrough: false, requestedMode: "build", mapToCursor: true }));
+
+test("an explicit OpenCode build mode recovers when the fallback workspace catalog times out", { timeout: 5000 }, (t) =>
+  assertCursorRouting(t, { lastChunk: null, fallsThrough: false, requestedMode: "build", coldStart: true }));
+
+test("a new session rejects an explicit mode absent from its chain", { timeout: 5000 }, (t) =>
+  assertCursorRouting(t, { lastChunk: null, fallsThrough: false, requestedMode: "default" }));
+
+test("a failed primary catalog read cannot reinterpret a shared mode ID on another provider", { timeout: 5000 }, (t) =>
+  assertCursorRouting(t, { lastChunk: null, fallsThrough: false, requestedMode: "build", primaryRead: "unavailable" }));
+
+test("a resumed session still handles a legacy default after its initial catalog read fails", { timeout: 5000 }, (t) =>
+  assertCursorRouting(t, { lastChunk: null, fallsThrough: false, requestedMode: "default", primaryRead: "retry" }));
+
 test("Cursor's plan notice falls through on the same turn using an explicit mode mapping", { timeout: 5000 }, (t) =>
   assertCursorRouting(t, { lastChunk: "plan to continue", fallsThrough: true }));
 
@@ -74,10 +131,16 @@ test("a switch retains a saved requirement evicted from the replay buffer", { ti
 test("a new archive can recover earlier history from a legacy session", { timeout: 5000 }, (t) =>
   assertCursorRouting(t, { lastChunk: "plan to continue", fallsThrough: true, history: "legacy" }));
 
-async function assertCursorRouting(t: TestContext, { lastChunk, fallsThrough, history }: {
+async function assertCursorRouting(t: TestContext, {
+  lastChunk, fallsThrough, history, requestedMode, mapToCursor, coldStart, primaryRead,
+}: {
   lastChunk: string | null;
   fallsThrough: boolean;
   history?: "timeline" | "checkpoint" | "legacy";
+  requestedMode?: "build" | "default";
+  mapToCursor?: boolean;
+  coldStart?: boolean;
+  primaryRead?: "unavailable" | "retry";
 }) {
   const home = await mkdtemp(join(tmpdir(), "cheapskate-mapping-"));
   const previousHome = process.env.PASEO_HOME;
@@ -98,10 +161,12 @@ async function assertCursorRouting(t: TestContext, { lastChunk, fallsThrough, hi
     ] });
   }
   const sourceSelection = "cursor/default";
-  const destSelection = "other_provider/dest-model";
+  if (primaryRead === "retry") await checkpoint.write({ items: [], lastSelection: sourceSelection });
+  const destSelection = requestedMode === "build" ? "opencode/dest-model" : "other_provider/dest-model";
   const models: Record<string, { id: string; label: string; modes: string[] }> = {
-    cursor: { id: "default", label: "Auto", modes: ["agent"] },
+    cursor: { id: "default", label: "Auto", modes: primaryRead === "unavailable" ? ["agent", "build"] : ["agent"] },
     other_provider: { id: "dest-model", label: "Dest", modes: ["y"] },
+    opencode: { id: "dest-model", label: "Dest", modes: ["build"] },
   };
   const receipts: Receipt[] = [];
   const sends: Array<{ text: string; attachments?: unknown }> = [];
@@ -129,6 +194,8 @@ async function assertCursorRouting(t: TestContext, { lastChunk, fallsThrough, hi
       | { type: "assistant_message"; text: string; messageId: string }
       | { type: "reasoning"; text: string } }
   };
+  let refreshed = !coldStart;
+  let primaryReads = 0;
   const paseo = {
     agents: { ref: (id: string) => id === "owner-mapping" ? owner : { refresh: async () => null } },
     config: { get: async () => ({ config: { providers: { cursor: { extends: "acp" } } } }) },
@@ -136,9 +203,22 @@ async function assertCursorRouting(t: TestContext, { lastChunk, fallsThrough, hi
       listModels: async (provider: string) => ({
         models: [{ id: models[provider].id, label: models[provider].label }],
       }),
-      listModes: async (provider: string) => ({ modes: models[provider].modes.map((id) => ({ id, label: id })) }),
+      listModes: async (provider: string) => {
+        if (provider === "cursor") {
+          primaryReads++;
+          if (primaryRead === "unavailable" || (primaryRead === "retry" && primaryReads === 1)) {
+            return { error: "Cursor catalog unavailable" };
+          }
+        }
+        if (provider === "opencode" && !refreshed) return { error: `OpenCode location ${home} did not activate within 30000ms` };
+        return { modes: models[provider].modes.map((id) => ({ id, label: id })) };
+      },
+      refresh: async ({ providers }: { providers: string[] }) => {
+        assert.deepEqual(providers, ["opencode"]);
+        refreshed = true;
+      },
       listControls: async ({ provider }: { provider: string }) => ({ options: provider === destSelection ? { permission: "ask" } : {} }),
-      snapshot: async () => ({ entries: [] }),
+      snapshot: async () => ({ entries: [{ provider: "cursor", defaultModeId: "agent" }] }),
     },
     workspaces: { ref: () => ({
       agents: { create: async ({ agentId, config }: { agentId: string; config: {
@@ -178,7 +258,9 @@ async function assertCursorRouting(t: TestContext, { lastChunk, fallsThrough, hi
       id: "cheapskate", name: "Cheapskate",
       ...chainSettings.parse({
         chain: `${sourceSelection}\n${destSelection}`,
-        mappings: [{ source: sourceSelection, sourceMode: "agent", destination: destSelection, destinationMode: "y" }],
+        mappings: mapToCursor
+          ? [{ source: destSelection, sourceMode: "build", destination: sourceSelection, destinationMode: "agent" }]
+          : [{ source: sourceSelection, sourceMode: "agent", destination: destSelection, destinationMode: "y" }],
       }),
     }],
   });
@@ -194,7 +276,8 @@ async function assertCursorRouting(t: TestContext, { lastChunk, fallsThrough, hi
       type: "session.open", requestId: "open", sessionId: "session", history: "skip",
       config: {
         cwd: home, env: { [ownerEnvKey]: "owner-mapping" }, mcpServers: {}, model: "cheapskate",
-        mode: "agent", persist: true, settings: {}, providerOptions: {}, toolPolicy,
+        mode: requestedMode ?? "agent", persist: true, settings: {},
+        providerOptions: requestedMode === "build" ? { auto_accept: true } : {}, toolPolicy,
       },
     });
     await connection.send({
@@ -205,7 +288,23 @@ async function assertCursorRouting(t: TestContext, { lastChunk, fallsThrough, hi
           ...(history ? [{ type: "text" as const, mimeType: "text/plain" as const, text: "note" }] : [])] },
       },
     });
-    assert.equal((await finished.promise).state, "completed");
+    const outcome = await finished.promise;
+    const missingMode = requestedMode === "default" && primaryRead !== "retry";
+    if (primaryRead === "unavailable" || missingMode) {
+      assert.equal(outcome.state, "failed");
+      assert.match(outcome.error?.message ?? "", primaryRead === "unavailable"
+        ? /Cursor catalog unavailable/ : /offers permission mode default/);
+      assert.deepEqual(launches, []);
+      return;
+    }
+    assert.equal(outcome.state, "completed", outcome.error?.message);
+    if (requestedMode === "build" && !mapToCursor) {
+      assert.deepEqual(launches, [
+        { provider: destSelection, modeId: "build", options: { permission: "ask", auto_accept: true }, toolPolicy },
+      ]);
+      assert.deepEqual(receipts[0]?.steps.map(({ result }) => result), ["permissions", "answered"]);
+      return;
+    }
     assert.deepEqual(launches, [
       { provider: sourceSelection, modeId: "agent", options: {}, toolPolicy },
       ...(fallsThrough ? [{ provider: destSelection, modeId: "y", options: { permission: "ask" }, toolPolicy }] : []),

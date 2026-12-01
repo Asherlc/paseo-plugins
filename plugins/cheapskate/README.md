@@ -34,6 +34,8 @@ Select the backend name next to the composer to see the reason for the latest sw
 
 On failover, Cheapskate uses the nearest available thinking level and a known equivalent or stricter permission mode. It skips a backend whose policy cannot preserve the selected restrictions. The timeline shows the backend and settings selected for the attempt. After a plugin reload, opening a Cheapskate draft populates the catalog used by CLI commands that specify a mode.
 
+When creating an agent, you can request a native permission mode from any eligible backend in the selected chain. For example, `build` can start on OpenCode in a Cursor-first chain. An earlier backend can run if it supports a safe mapping for that mode or you configured an explicit mapping. If the selected chain has no backend offering the requested mode, Cheapskate reports an error.
+
 ## What happens when a model fails
 
 Cheapskate switches on quota and rate-limit failures, oversized tool-call grammars, and OpenCode’s compaction summary output limit. You can opt in to switching on provider overload. Ordinary errors stop the turn and surface in the chat. Each backend is tried once in a turn. A successful backend handles subsequent turns until it fails or is removed from the chain. Settings changes take effect on the next turn.

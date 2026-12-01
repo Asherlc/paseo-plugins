@@ -103,6 +103,10 @@ export function billingDecision(policy: BillingPolicy, cost?: BackendCost) {
   return policy === "ask" ? "ask" : "skip";
 }
 
-export function primarySelection(preset: ChainSettings) {
-  return parseChain(preset.chain).find((backend) => billingDecision(preset.billing, preset.costs[backend]) !== "skip");
+export function primarySelection(preset: ChainSettings): string | undefined {
+  return eligibleBackends(preset)[0];
+}
+
+export function eligibleBackends(preset: ChainSettings) {
+  return parseChain(preset.chain).filter((backend) => billingDecision(preset.billing, preset.costs[backend]) !== "skip");
 }
