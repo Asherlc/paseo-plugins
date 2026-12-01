@@ -3,15 +3,36 @@ import { Platform } from "react-native";
 import { AttachmentMessage } from "./client/attachment-message";
 import { ConnectionSettingsScreen } from "./client/connection-settings";
 import { attachmentMessage, messageSchema } from "./client/message";
+import { DevinWorkspacePanel } from "./client/workspace-panel";
 
 export default function contribute(client: PluginClientContext) {
   const removeSettings = client.addSettingsScreen({
     id: "connection",
-    title: "Devin attachments",
+    title: "Devin",
     icon: "Paperclip",
     Component: ConnectionSettingsScreen,
   });
-  if (Platform.OS !== "web") return removeSettings;
+  const removePanel = client.addWorkspacePanel({
+    id: "devin",
+    title: "Devin",
+    icon: "Bot",
+    Component: (props) => <DevinWorkspacePanel key={props.workspaceId} {...props} client={client} />,
+  });
+  const removeCommand = client.addCommandCenterItem({
+    id: "open-devin",
+    title: "Open Devin",
+    icon: "Bot",
+    context: "workspace",
+    onSelect({ openPanel }) {
+      openPanel("devin");
+    },
+  });
+  function removeWorkspaceContributions() {
+    removeCommand();
+    removePanel();
+    removeSettings();
+  }
+  if (Platform.OS !== "web") return removeWorkspaceContributions;
 
   const removeRenderer = client.addTimelineRenderer({
     kind: "attachment-message",
@@ -34,6 +55,6 @@ export default function contribute(client: PluginClientContext) {
   return () => {
     removeTransformer();
     removeRenderer();
-    removeSettings();
+    removeWorkspaceContributions();
   };
 }

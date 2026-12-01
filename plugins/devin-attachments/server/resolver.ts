@@ -1,5 +1,8 @@
 import { z } from "zod";
-import { attachmentInput, defaultAttachmentHost, pathSegment, type AttachmentInput } from "../shared/attachments";
+import {
+  attachmentInput, defaultAttachmentHost, pathSegment,
+  type AttachmentInput, type SessionArtifactInput,
+} from "../shared/attachments";
 import { attachmentHost, type ConnectionSettings } from "../shared/settings";
 
 const maxFileBytes = 64 * 1024 * 1024;
@@ -190,26 +193,16 @@ export function createResolver({
     }
   }
 
-  return async (input: AttachmentInput): Promise<Result> => {
-    if (!attachmentHost.safeParse(host).success) return { error: "invalid attachment host" };
-    const parsed = attachmentInput.safeParse({
-      ...input,
-      orgId: input.orgId ?? orgDefault,
-      sessionId: input.sessionId ?? sessionDefault,
-    });
-    if (!parsed.success) return { error: "invalid attachment reference" };
-    const { uuid, orgId, sessionId, filename } = parsed.data;
-    const key = JSON.stringify([orgId, uuid]);
+  function resolveCached(key: string, pendingKey: string, load: () => Promise<Result>): Promise<Result> {
     const cached = cache.get(key);
     if (cached) {
       remember(key, cached);
-      return cached;
+      return Promise.resolve(cached);
     }
 
-    const pendingKey = JSON.stringify([key, sessionId, filename]);
     const active = pending.get(pendingKey);
     if (active) return active;
-    const loading = download(parsed.data)
+    const loading = load()
       .then((result) => {
         if ("bytes" in result) remember(key, result);
         return result;
@@ -218,5 +211,31 @@ export function createResolver({
       .finally(() => pending.delete(pendingKey));
     pending.set(pendingKey, loading);
     return loading;
-  };
+  }
+
+  async function resolve(input: AttachmentInput): Promise<Result> {
+    if (!attachmentHost.safeParse(host).success) return { error: "invalid attachment host" };
+    const requestedOrg = input.orgId ?? orgDefault;
+    const parsed = attachmentInput.safeParse({
+      ...input,
+      orgId: requestedOrg,
+      sessionId: input.sessionId ?? (requestedOrg === orgDefault ? sessionDefault : undefined),
+    });
+    if (!parsed.success) return { error: "invalid attachment reference" };
+    const { uuid, orgId, sessionId, filename } = parsed.data;
+    const key = JSON.stringify([orgId, uuid]);
+    return resolveCached(key, JSON.stringify([key, sessionId, filename]), () => download(parsed.data));
+  }
+
+  async function resolveArtifact({ orgId, sessionId, attachmentId, filename }: SessionArtifactInput): Promise<Result> {
+    if (!token) return { error: "auth required" };
+    const key = JSON.stringify([orgId, attachmentId, filename]);
+    return resolveCached(key, JSON.stringify([key, sessionId]), () => getFile(
+      `${apiOrigin}/v3/organizations/${orgId}/attachments/${encodeURIComponent(attachmentId)}/${encodeURIComponent(filename)}`,
+      attachmentId,
+      filename,
+    ));
+  }
+
+  return { resolve, resolveArtifact };
 }

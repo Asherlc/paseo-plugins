@@ -46,7 +46,7 @@ test("the bare example tries web, session lookup, named web, then authenticated 
     [download, () => Response.redirect(signed, 307), "Bearer test-token"],
     [signed, imageResponse],
   );
-  const resolve = createResolver({ request: mock.request, config });
+  const { resolve } = createResolver({ request: mock.request, config });
   const input = { uuid, orgId };
   const results = await Promise.all([resolve(input), resolve(input)]);
   assert.deepEqual(results[0], { bytes: image, filename, contentType: "image/webp" });
@@ -62,7 +62,7 @@ test("the named HTTPS example supplies a filename and reaches v3 without listing
     [download, () => Response.redirect(signed, 307), "Bearer test-token"],
     [signed, imageResponse],
   );
-  const resolve = createResolver({ request: mock.request, config: { ...config, host: alternateHost } });
+  const { resolve } = createResolver({ request: mock.request, config: { ...config, host: alternateHost } });
   assert.deepEqual(await resolve({ uuid, filename }), { bytes: image, filename, contentType: "image/webp" });
   mock.verify();
 });
@@ -73,7 +73,7 @@ test("the first working route wins, and failed requests can be retried", async (
     [named, () => new Response(null, { status: 401 })],
     [bare, imageResponse],
   );
-  const resolve = createResolver({ request: mock.request, config: {} });
+  const { resolve } = createResolver({ request: mock.request, config: {} });
   assert.deepEqual(await resolve({ uuid, orgId, filename }), { error: "auth required" });
   assert.deepEqual(await resolve({ uuid, orgId, filename }), { bytes: image, filename, contentType: "image/webp" });
   mock.verify();
@@ -84,8 +84,32 @@ test("org-scoped cache entries cannot serve another organization", async () => {
     [bare, imageResponse],
     [bare, () => new Response(null, { status: 404 })],
   );
-  const resolve = createResolver({ request: mock.request, config: {} });
+  const { resolve } = createResolver({ request: mock.request, config: {} });
   assert.ok("bytes" in await resolve({ uuid, orgId }));
   assert.deepEqual(await resolve({ uuid, orgId: "org-different" }), { error: "auth required" });
   mock.verify();
+});
+
+test("downloads listed artifacts using their Devin ID and filename", async () => {
+  const mock = simulate(
+    [`${api}/attachments/att_recording/${filename}`, () => Response.redirect(signed, 307), "Bearer test-token"],
+    [signed, imageResponse],
+    [`${api}/attachments/att_recording/wrong.webp`, () => new Response(null, { status: 404 }), "Bearer test-token"],
+  );
+  const { resolveArtifact } = createResolver({ request: mock.request, config });
+  const artifact = { attachmentId: "att_recording", orgId, sessionId, filename };
+  assert.deepEqual(await resolveArtifact(artifact), { bytes: image, filename, contentType: "image/webp" });
+  assert.deepEqual(await resolveArtifact(artifact), { bytes: image, filename, contentType: "image/webp" });
+  assert.deepEqual(await resolveArtifact({ ...artifact, filename: "wrong.webp" }), { error: "not found" });
+  mock.verify();
+});
+
+test("does not look up an attachment in another organization's default session", async () => {
+  const requests: string[] = [];
+  const { resolve } = createResolver({ config, request: async (url) => {
+    requests.push(String(url));
+    return new Response(null, { status: 404 });
+  } });
+  assert.deepEqual(await resolve({ uuid, orgId: "org-other" }), { error: "Devin session ID or filename required" });
+  assert.deepEqual(requests, [bare]);
 });
