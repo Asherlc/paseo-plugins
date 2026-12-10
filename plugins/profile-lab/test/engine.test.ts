@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { EvaluationEngine, launchOf } from "../server/engine.ts";
 import type { Candidate, EngineDependencies, EvaluationScore, LabPolicy, Launch, RolePolicy, RunRequest, SavedProfile, Suite } from "../server/contracts.ts";
+import type { PublishedReviewComparison } from "../server/published.ts";
 
 const role: RolePolicy = { id: "routine-review", profileId: "review", suiteId: "review-v1", allowedProviders: ["codex", "claude"], permissionBoundary: "review-readonly", cadenceMs: 1000, timeoutMs: 100, screenRepeats: 1, confirmationRepeats: 2, minMatched: 6, minRecall: .9, minSeverityRecall: .9, maxFalsePositives: .1, minImprovement: .1, maxCostRatio: 1.2, maxLatencyRatio: 2, requireCost: true, rollbackFailures: 2, rollbackRecallDrop: .1 };
 const policy: LabPolicy = { version: 1, mode: "automatic", paused: false, periodMs: 100_000, periodRunLimit: 1000, tickRunLimit: 100, concurrency: 1, maxAttempts: 2, retryDelayMs: 1, reserveCostPerRun: .1, periodCostLimit: 1000, roles: [role] };
@@ -54,6 +55,8 @@ function harness(overrides: Partial<LabPolicy> = {}) {
     get engine() { return engine; }, get calls() { return calls; }, get changes() { return changes; }, get current() { return current; },
     advance(ms = 1000) { clock += ms; },
     candidates(value: Candidate[]) { candidates = value; }, quality(value: typeof quality) { quality = value; }, missingCost() { cost = undefined; },
+    suite(value: Suite) { dependencies.suites = [value]; },
+    publishedEvidence(value: NonNullable<EngineDependencies["publishedEvidence"]>) { dependencies.publishedEvidence = value; },
     scorer(value: EngineDependencies["scorer"]) { dependencies.scorer = value; },
     pauseCheck(value: NonNullable<EngineDependencies["shouldPause"]>) { dependencies.shouldPause = value; },
     humanEdit() { current.notes = "Human changed this"; }, race() { editDuringCAS = true; }, crashAfterCAS() { crashAfterCAS = true; },
@@ -62,6 +65,129 @@ function harness(overrides: Partial<LabPolicy> = {}) {
     cleanup() { engine.close(); rmSync(directory, { recursive: true, force: true }); }, directory,
   };
 }
+
+const upstreamSuite: Suite = { ...suite, source: "upstream", scoringCostPerReview: .125 };
+const upstreamConfirmationSuite: Suite = { ...upstreamSuite, cases: upstreamSuite.cases.filter(item => item.partition === "confirm") };
+const publishedRole: RolePolicy = { ...role, publishedScreening: { minScoreDelta: .08 }, maxCandidatesPerDiscovery: 1 };
+function publishedComparison(revision = "published-v1"): PublishedReviewComparison {
+  return {
+    verdict: "favorable", priority: 2,
+    comparisons: [{
+      source: "Published review evaluation", url: "https://example.test/benchmark", revision, harness: "Shared review harness",
+      metric: "f2", pullRequests: 50, repeats: 3,
+      incumbent: { model: "old", score: .5, recall: .6, precision: .4, costPerReview: .1 },
+      challenger: { model: "new", score: .65, recall: .73, precision: .52, costPerReview: .08 },
+    }],
+  };
+}
+
+test("published screening runs actual paired confirmation and keeps the incumbent when local evidence ties", async () => {
+  const h = harness({ roles: [publishedRole], tickRunLimit: 6 });
+  try {
+    h.suite(upstreamSuite);
+    h.quality(() => "good");
+    h.publishedEvidence({ compare: () => publishedComparison(), canReplaceScreening: true });
+    await h.engine.tick();
+    assert.equal(h.calls, 6);
+    assert.equal(h.changes, 0);
+    assert.equal(h.engine.history().rounds[0]?.screening, "published");
+    assert.ok(h.engine.history().jobs.every(job => job.phase === "confirm"));
+    h.restart();
+    await h.engine.tick();
+    assert.equal(h.calls, 12);
+    assert.equal(h.changes, 0);
+    const state = h.engine.history();
+    assert.equal(state.rounds[0]?.publishedEvidence?.sources[0]?.revision, "published-v1");
+    assert.equal(state.rounds[0]?.publishedEvidence?.sources[0]?.challengerCost, .08);
+    assert.ok(state.audit.some(event => event.action === "published-screening"));
+    assert.ok(state.audit.some(event => event.action === "held" && event.reason.includes("tie")));
+  } finally { h.cleanup(); }
+});
+
+test("skipping screening requires upstream data, a healthy published source and clear comparable evidence", async () => {
+  const overlapping = publishedComparison();
+  const row = overlapping.comparisons[0];
+  assert.ok(row);
+  row.incumbent.scoreInterval = [.42, .62];
+  row.challenger.scoreInterval = [.61, .78];
+  const variants = [
+    { testSuite: suite, evidence: publishedComparison(), available: true },
+    { testSuite: upstreamSuite, evidence: publishedComparison(), available: false },
+    { testSuite: upstreamSuite, evidence: { ...publishedComparison(), verdict: "conflicting" }, available: true },
+    { testSuite: upstreamSuite, evidence: overlapping, available: true },
+  ] satisfies { testSuite: Suite; evidence: PublishedReviewComparison; available: boolean }[];
+  for (const { testSuite, evidence, available } of variants) {
+    const h = harness({ roles: [publishedRole], tickRunLimit: 1 });
+    try {
+      h.suite(testSuite);
+      h.publishedEvidence({ compare: () => evidence, canReplaceScreening: available });
+      await h.engine.tick();
+      assert.equal(h.engine.history().jobs[0]?.phase, "screen");
+      assert.equal(h.changes, 0);
+    } finally { h.cleanup(); }
+  }
+});
+
+test("a capped roster starts with favorable evidence and skips unchanged completed comparisons on subsequent cadence", async () => {
+  const h = harness({ roles: [publishedRole] });
+  try {
+    h.suite(upstreamConfirmationSuite);
+    h.quality(() => "good");
+    h.candidates([
+      { launch: { ...launch, model: "unranked" }, revision: "catalog-v1", permissionBoundary: role.permissionBoundary },
+      { launch, revision: "catalog-v1", permissionBoundary: role.permissionBoundary },
+    ]);
+    let revision = "one";
+    h.publishedEvidence({ compare: (_incumbent, candidate) => candidate.model === "new" ? publishedComparison(revision) : { verdict: "unmatched", comparisons: [], priority: 0 } });
+    await h.engine.tick();
+    assert.equal(h.calls, 12);
+    assert.deepEqual(h.engine.history().rounds.map(round => round.candidate.launch.model), ["new"]);
+    assert.ok(h.engine.history().audit.some(event => event.action === "confirmation-only"));
+    revision = "two";
+    h.restart();
+    h.advance();
+    await h.engine.tick();
+    assert.deepEqual(h.engine.history().rounds.map(round => round.candidate.launch.model), ["new", "unranked"]);
+    h.advance();
+    await h.engine.tick();
+    assert.equal(h.calls, 24);
+    assert.equal(h.changes, 0);
+  } finally { h.cleanup(); }
+});
+
+test("upstream score budget reserves separate reviewer and judge calls before dispatch", async () => {
+  for (const limits of [{ periodRunLimit: 1 }, { periodCostLimit: .2 }]) {
+    const h = harness({ ...limits, roles: [publishedRole] });
+    try {
+      h.suite(upstreamConfirmationSuite);
+      await h.engine.tick();
+      assert.equal(h.calls, 0);
+      assert.equal(h.engine.history().reservations.length, 0);
+    } finally { h.cleanup(); }
+  }
+});
+
+test("committee judge runs once per merged review and waits for the next budget period without rerunning reviews", async () => {
+  const h = harness({ periodRunLimit: 36, roles: [{ ...publishedRole, referenceCommittee: [{ ...launch, model: "glm" }, { ...launch, model: "deepseek" }] }] });
+  try {
+    h.suite(upstreamConfirmationSuite);
+    h.quality(() => JSON.stringify({ findings: [] }));
+    let judged = 0;
+    h.scorer({ score: async () => { judged++; return { materialRecall: 1, severityRecall: 1, falsePositives: 0, uncertain: false }; } });
+    await h.engine.tick();
+    assert.equal(h.calls, 24);
+    assert.equal(judged, 12);
+    assert.equal(h.engine.history().reservations.filter(reservation => reservation.kind === "judge").length, 12);
+    assert.equal(h.engine.history().rounds[0]?.status, "confirm");
+    h.restart();
+    h.advance(policy.periodMs + 1);
+    await h.engine.tick();
+    assert.equal(h.calls, 24);
+    assert.equal(judged, 18);
+    assert.equal(h.engine.history().jobs.filter(job => job.side === "aggregate").length, 6);
+    assert.equal(h.changes, 0);
+  } finally { h.cleanup(); }
+});
 
 test("discovers, screens, independently confirms, automatically promotes and preserves saved fields", async () => {
   const h = harness(); try {

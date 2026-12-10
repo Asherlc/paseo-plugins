@@ -1,9 +1,71 @@
 {
   "endpoint": "ws://127.0.0.1:6767/ws",
-  "suites": [
+  "publishedScores": [
     {
-      "path": "/absolute/path/to/fixtures/review-v1.json",
-      "sha256": "ba79c2bf8872b13ce23f467c7bbbab361a355731b43610b5889c19c0d4dfa72e"
+      "kind": "kodus",
+      "models": {
+        "opencode/replace-with-installed-glm-id": "glm-5.3",
+        "claude/claude-sonnet-5-5": "claude-sonnet-5.5"
+      }
+    },
+    {
+      "kind": "ironbee",
+      "models": {
+        "opencode/replace-with-installed-glm-id": "glm-5.3@default",
+        "claude/claude-sonnet-5-5": "claude-sonnet-5.5@low"
+      }
+    }
+  ],
+  "reviewBench": [
+    {
+      "id": "reviewbench-routine",
+      "directory": "/absolute/path/to/ReviewBench",
+      "revision": "4055596a2bfa9e933a086e5311116f8b1c2b118a",
+      "cases": [
+        {
+          "key": "AA-Factory_aafactory-prototype_17-a1978cb7",
+          "partition": "confirm"
+        },
+        {
+          "key": "ardevd_jadx-collaboration_3-853179dc",
+          "partition": "confirm"
+        },
+        {
+          "key": "fredericboyer_dev-team_797-3bc9ea25",
+          "partition": "confirm"
+        },
+        {
+          "key": "k1LoW_gh-copilot-review_9-f9828193",
+          "partition": "confirm"
+        },
+        {
+          "key": "NightHawkATL_ntp-dashboard_84-2f4b8699",
+          "partition": "confirm"
+        },
+        {
+          "key": "OpenDevicePartnership_embedded-services_793-f63a0246",
+          "partition": "confirm"
+        },
+        {
+          "key": "renedierking_LANdalf_88-bc1698f4",
+          "partition": "confirm"
+        },
+        {
+          "key": "konturio_disaster-ninja-fe_1208-04c27fe9",
+          "partition": "confirm"
+        }
+      ],
+      "allowedProviders": [
+        "opencode",
+        "claude"
+      ],
+      "judge": {
+        "provider": "openai",
+        "model": "replace-with-approved-judge-model",
+        "apiKeyFile": "/absolute/path/to/private/judge-api-key",
+        "timeoutMs": 180000,
+        "reserveUsd": 0.25
+      }
     }
   ],
   "challengers": {
@@ -32,26 +94,27 @@
       {
         "id": "routine-pr-review",
         "profileId": "replace-with-existing-saved-profile-id",
-        "suiteId": "synthetic-pr-review",
+        "suiteId": "reviewbench-routine",
         "allowedProviders": [
           "opencode",
           "claude"
         ],
         "permissionBoundary": "review-plan",
-        "cadenceMs": 86400000,
+        "cadenceMs": 604800000,
         "timeoutMs": 180000,
         "screenRepeats": 1,
         "confirmationRepeats": 2,
         "minMatched": 16,
-        "minRecall": 0.95,
-        "minSeverityRecall": 0.98,
-        "maxFalsePositives": 0,
+        "minRecall": 0.35,
+        "minSeverityRecall": 0.5,
+        "maxFalsePositives": 2,
         "minImprovement": 0.1,
         "maxCostRatio": 1.25,
         "maxLatencyRatio": 1.5,
         "requireCost": true,
         "rollbackFailures": 2,
-        "rollbackRecallDrop": 0.1
+        "rollbackRecallDrop": 0.1,
+        "maxCandidatesPerDiscovery": 1
       }
     ]
   },

@@ -1,3 +1,5 @@
+import type { PublishedReviewComparison } from "./published.ts";
+
 export type Launch = {
   provider: string;
   model: string;
@@ -10,7 +12,14 @@ export type Launch = {
 export type SavedProfile = Launch & { id: string; name?: string; notes?: string; [key: string]: unknown };
 export type Candidate = { launch: Launch; revision: string; permissionBoundary: string };
 export type ReviewCase = { id: string; input: string; partition: "screen" | "confirm"; allowedProviders?: string[] };
-export type Suite = { id: string; version: string; cases: ReviewCase[] };
+export type Suite = {
+  id: string;
+  version: string;
+  cases: ReviewCase[];
+  source?: "upstream";
+  /** Cost allowance reserved before an upstream scoring request. */
+  scoringCostPerReview?: number;
+};
 export type EvaluationScore = { materialRecall: number; severityRecall: number; falsePositives: number; uncertain: boolean; materialExpected?: number; materialFound?: number; severityExpected?: number; severityFound?: number };
 export type RunResult = {
   output: string;
@@ -39,6 +48,9 @@ export type RolePolicy = {
   cadenceMs: number;
   timeoutMs: number;
   screenRepeats: number;
+  /** Allow consistent, comparable published results to replace screening for upstream suites. */
+  publishedScreening?: { minScoreDelta: number };
+  maxCandidatesPerDiscovery?: number;
   confirmationRepeats: number;
   minMatched: number;
   minRecall: number;
@@ -72,6 +84,10 @@ export type EngineDependencies = {
   runner: Runner;
   scorer: Scorer;
   suites: Suite[];
+  publishedEvidence?: {
+    compare(incumbent: Launch, challenger: Launch): PublishedReviewComparison;
+    canReplaceScreening?: boolean;
+  };
   now?: () => number;
   shouldPause?: () => Promise<boolean>;
   authorizeLaunch?: (source: Launch, destination: Launch) => Promise<boolean>;

@@ -40,7 +40,7 @@ Review Devin recordings and live previews, ask DeepWiki about the workspace’s 
 
 ### Profile Lab
 
-Background evaluation of saved profiles with pinned review fixtures, independent confirmation, automatic promotion and rollback.
+Background evaluation of saved profiles using published code-review results and matched confirmation with GitHub ReviewBench. Promotes and rolls back profiles automatically under a configured policy.
 
 - [Setup, policy and operational limits](plugins/profile-lab/README.md)
 - Isolated demonstration: `cd plugins/profile-lab && npm ci --ignore-scripts && npm run dry-run`.

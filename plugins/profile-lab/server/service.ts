@@ -8,6 +8,8 @@ import { readConfiguration } from "./config.ts";
 import { preservesAuthorization } from "./permissions.ts";
 import { EvaluationEngine } from "./engine.ts";
 import { loadSuites } from "./scoring.ts";
+import { loadReviewBench } from "./reviewbench.ts";
+import { loadPublishedReviewEvidence } from "./published.ts";
 import { PaseoToCatalogAdapter, PaseoToProfileStoreAdapter, PaseoToRunnerAdapter, registerEvaluationIsolation } from "./paseo.ts";
 
 /** A timer owns no host UI and starts without waiting for a human agent turn. */
@@ -39,9 +41,26 @@ export class EvaluationService {
     await mkdir(stateRoot, { recursive: true, mode: 0o700 });
     await mkdir(runRoot, { recursive: true, mode: 0o700 });
     const sources = configuration.suites.map(source => ({ ...source, path: resolve(this.#root, source.path) }));
-    const loaded = await loadSuites(sources);
+    const [local, benchmarks, published] = await Promise.all([
+      loadSuites(sources),
+      Promise.all(configuration.reviewBench.map(benchmark => loadReviewBench({
+        ...benchmark, directory: resolve(this.#root, benchmark.directory),
+        judge: { ...benchmark.judge, apiKeyFile: resolve(this.#root, benchmark.judge.apiKeyFile) },
+      }, join(stateRoot, "reviewbench", benchmark.id)))),
+      loadPublishedReviewEvidence(configuration.publishedScores, {
+        cacheDirectory: join(stateRoot, "published"), baseDirectory: this.#root,
+      }),
+    ]);
+    for (const diagnostic of published.diagnostics) console.warn("Profile Lab published evidence:", diagnostic);
+    const suites = [...local.suites, ...benchmarks.flatMap(benchmark => benchmark.suites)];
+    if (new Set(suites.map(suite => suite.id)).size !== suites.length) throw new Error("Confirmation suite IDs must be unique");
+    for (const role of configuration.policy.roles) {
+      if (!suites.some(suite => suite.id === role.suiteId)) throw new Error(`Missing confirmation suite ${role.suiteId} for ${role.id}`);
+    }
+    const caseScorers = new Map([...benchmarks, local].flatMap(benchmark =>
+      benchmark.suites.flatMap(suite => suite.cases.map(fixture => [fixture.id, benchmark.scorer] satisfies [string, typeof benchmark.scorer]))));
     const daemonHome = process.env.PASEO_HOME ?? join(homedir(), ".paseo");
-    const protectedPaths = [stateRoot, configurationPath, join(daemonHome, "config.json"), join(daemonHome, "daemon-keypair.json"), join(daemonHome, "runtime"), ...configuration.protectedPaths.map(path => resolve(this.#root, path)), ...await Promise.all(sources.map(async source => dirname(await realpath(source.path))))];
+    const protectedPaths = [stateRoot, configurationPath, join(daemonHome, "config.json"), join(daemonHome, "daemon-keypair.json"), join(daemonHome, "runtime"), ...configuration.protectedPaths.map(path => resolve(this.#root, path)), ...await Promise.all(sources.map(async source => dirname(await realpath(source.path)))), ...benchmarks.flatMap(benchmark => benchmark.protectedPaths)];
     const removeIsolation = registerEvaluationIsolation(this.#server, { protectedPaths, runRoot, daemonPort: Number(new URL(configuration.endpoint).port || 80) });
     const password = configuration.passwordEnv ? process.env[configuration.passwordEnv] : undefined;
     if (configuration.passwordEnv && !password) { removeIsolation(); throw new Error("Configured daemon password environment variable is missing"); }
@@ -55,7 +74,18 @@ export class EvaluationService {
       if (!expectedHost || directory.self.serverId !== expectedHost) throw new Error("Evaluation endpoint must be the daemon hosting this plugin and its isolation hooks");
       engine = new EvaluationEngine(stateRoot, configuration.policy, {
         profiles: new PaseoToProfileStoreAdapter(client), catalog: new PaseoToCatalogAdapter(client, { challengers: configuration.challengers, cwd: runRoot }),
-        runner, ...loaded,
+        runner, suites,
+        publishedEvidence: {
+          compare: (incumbent, challenger) => published.compare(incumbent, challenger),
+          canReplaceScreening: published.diagnostics.length === 0,
+        },
+        scorer: {
+          async score(fixture, output) {
+            const scorer = caseScorers.get(fixture.id);
+            if (!scorer) throw new Error("No scorer for the pinned fixture");
+            return scorer.score(fixture, output);
+          },
+        },
         authorizeLaunch: async (source, destination) => {
           const { config } = await client.config.get();
           const family = (provider: string) => { const extended = config.providers?.[provider]?.extends; return typeof extended === "string" ? extended : provider; };
