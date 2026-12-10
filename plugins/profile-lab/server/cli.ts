@@ -1,9 +1,9 @@
-import { mkdtemp, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { DatabaseSync } from "node:sqlite";
-import { configSchema } from "./config.ts";
+import { configSchema, isOperatorPaused, operatorPausePath } from "./config.ts";
 import { runDemo } from "./demo.ts";
 import { loadPublishedReviewEvidence } from "./published.ts";
 
@@ -18,6 +18,8 @@ const { values } = parseArgs({ options: {
   history: { type: "boolean" }, check: { type: "boolean" },
   published: { type: "boolean" }, incumbent: { type: "string" }, challenger: { type: "string" },
 } });
+const selectedModes = [values["dry-run"], values.pause, values.resume, values.history, values.check, values.published].filter(Boolean);
+if (selectedModes.length > 1) throw new Error("Choose one of --dry-run, --check, --pause, --resume, --history or --published");
 if (values["dry-run"]) {
   const directory = values.home ? resolve(values.home) : await mkdtemp(join(tmpdir(), "profile-lab-demo-"));
   const result = await runDemo(directory);
@@ -40,18 +42,21 @@ if (values["dry-run"]) {
       console.log(JSON.stringify({ recent }, null, 2));
     } finally { db.close(); }
   } else {
-    const path = join(root, "config.json");
-    const prior = await readFile(path, "utf8");
-    const configuration = configSchema.parse(JSON.parse(prior));
-    if (values.pause && values.resume) throw new Error("Choose pause or resume");
-    if (values.pause || values.resume) {
-      configuration.policy.paused = !!values.pause;
-      const temporary = `${path}.${process.pid}.tmp`;
-      await writeFile(temporary, JSON.stringify(configuration, null, 2) + "\n", { mode: 0o600 });
-      if (await readFile(path, "utf8") !== prior) throw new Error("Configuration changed concurrently");
-      await rename(temporary, path);
+    const configuration = configSchema.parse(JSON.parse(await readFile(join(root, "config.json"), "utf8")));
+    const pausePath = operatorPausePath(root);
+    if (values.pause) {
+      await mkdir(dirname(pausePath), { recursive: true, mode: 0o700 });
+      await writeFile(pausePath, Buffer.alloc(0), { flag: "wx", mode: 0o600 }).catch(error => {
+        if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+      });
     }
-    console.log(JSON.stringify({ valid: true, mode: configuration.policy.mode, paused: configuration.policy.paused, roles: configuration.policy.roles.map(role => role.id) }));
+    if (values.resume) {
+      await unlink(pausePath).catch(error => {
+        if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+      });
+    }
+    const paused = configuration.policy.paused || await isOperatorPaused(root);
+    console.log(JSON.stringify({ valid: true, mode: configuration.policy.mode, paused, roles: configuration.policy.roles.map(role => role.id) }));
   }
 } else {
   throw new Error("Use --dry-run, or --home <profile-lab directory> with --check, --pause, --resume, --history or --published");

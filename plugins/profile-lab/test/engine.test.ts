@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import { EvaluationEngine, launchOf } from "../server/engine.ts";
 import type { Candidate, EngineDependencies, EvaluationScore, LabPolicy, Launch, RolePolicy, RunRequest, SavedProfile, Suite } from "../server/contracts.ts";
 import type { PublishedReviewComparison } from "../server/published.ts";
@@ -26,6 +27,7 @@ function harness(overrides: Partial<LabPolicy> = {}) {
   let candidates: Candidate[] = [{ launch, revision: "catalog-v1", permissionBoundary: role.permissionBoundary }];
   let quality: (request: RunRequest) => string = request => request.launch.model === "new" ? "good" : "weak";
   let cost: number | undefined = .1;
+  let profileDeleted = false;
   let editDuringCAS = false;
   let crashAfterCAS = false;
   let calls = 0;
@@ -33,11 +35,13 @@ function harness(overrides: Partial<LabPolicy> = {}) {
   const dependencies: EngineDependencies = {
     now: () => clock,
     suites: [suite],
+    authorizeLaunch: async () => true,
+    shouldPause: async () => false,
     profiles: {
-      get: async () => structuredClone(current),
+      get: async () => profileDeleted ? undefined : structuredClone(current),
       compareAndSet: async (_id, expected, replacement) => {
         if (editDuringCAS) current.notes = "Concurrent human note";
-        if (JSON.stringify(current) !== JSON.stringify(expected)) return false;
+        if (!isDeepStrictEqual(current, expected)) return false;
         current = { ...current, ...replacement };
         for (const key of ["modeId", "thinkingOptionId", "featureValues", "systemPrompt", "options"]) if (!Object.hasOwn(replacement, key)) delete current[key];
         changes++;
@@ -59,7 +63,8 @@ function harness(overrides: Partial<LabPolicy> = {}) {
     publishedEvidence(value: NonNullable<EngineDependencies["publishedEvidence"]>) { dependencies.publishedEvidence = value; },
     scorer(value: EngineDependencies["scorer"]) { dependencies.scorer = value; },
     pauseCheck(value: NonNullable<EngineDependencies["shouldPause"]>) { dependencies.shouldPause = value; },
-    humanEdit() { current.notes = "Human changed this"; }, race() { editDuringCAS = true; }, crashAfterCAS() { crashAfterCAS = true; },
+    humanEdit() { current.notes = "Human changed this"; }, deleteProfile() { profileDeleted = true; },
+    race() { editDuringCAS = true; }, crashAfterCAS() { crashAfterCAS = true; },
     restart(next = settings) { engine.close(); engine = new EvaluationEngine(directory, next, dependencies); },
     database() { return new DatabaseSync(join(directory, "evaluations.sqlite")); },
     cleanup() { engine.close(); rmSync(directory, { recursive: true, force: true }); }, directory,
@@ -189,6 +194,36 @@ test("committee judge runs once per merged review and waits for the next budget 
   } finally { h.cleanup(); }
 });
 
+test("a transient committee judge failure retries the aggregate without rerunning reviewers", async () => {
+  const h = harness({ roles: [{ ...publishedRole, referenceCommittee: [{ ...launch, model: "glm" }, { ...launch, model: "deepseek" }] }] });
+  try {
+    h.suite(upstreamConfirmationSuite);
+    h.quality(request => request.launch.model === "glm" ? '{"findings":[{"defect":"committee"}]}' : '{"findings":[]}');
+    let failed = false;
+    h.scorer({
+      async score(_fixture, output) {
+        if (!failed && output.includes("committee")) {
+          failed = true;
+          throw new Error("Judge temporarily unavailable");
+        }
+        return { materialRecall: 1, severityRecall: 1, falsePositives: 0, uncertain: false };
+      },
+    });
+    await h.engine.tick();
+    assert.equal(h.calls, 24);
+    assert.equal(h.engine.history().rounds[0]?.status, "confirm");
+    h.restart();
+    h.advance(policy.retryDelayMs);
+    await h.engine.tick();
+    assert.equal(h.calls, 24);
+    const state = h.engine.history();
+    const retried = state.jobs.find(job => job.side === "aggregate" && job.attempts.length === 2);
+    assert.equal(retried?.status, "completed");
+    assert.match(retried?.attempts[0]?.error ?? "", /Judge temporarily unavailable/);
+    assert.equal(state.reservations.filter(reservation => reservation.kind === "judge").length, 19);
+  } finally { h.cleanup(); }
+});
+
 test("discovers, screens, independently confirms, automatically promotes and preserves saved fields", async () => {
   const h = harness(); try {
     await h.engine.tick();
@@ -224,6 +259,17 @@ test("human edit while queued and at compare-and-set are preserved", async () =>
   const queued = harness({ tickRunLimit: 1 }); try { await queued.engine.tick(); queued.humanEdit(); await queued.engine.tick(); assert.equal(queued.calls, 1); assert.equal(queued.current.notes, "Human changed this"); } finally { queued.cleanup(); }
   const race = harness(); try { race.race(); await race.engine.tick(); assert.equal(race.changes, 0); assert.equal(race.current.notes, "Concurrent human note"); } finally { race.cleanup(); }
 });
+test("deleting the saved profile holds an active comparison without launching more reviews", async () => {
+  const h = harness({ tickRunLimit: 1 });
+  try {
+    await h.engine.tick();
+    h.deleteProfile();
+    await h.engine.tick();
+    assert.equal(h.calls, 1);
+    assert.equal(h.changes, 0);
+    assert.equal(h.engine.history().rounds[0]?.status, "held");
+  } finally { h.cleanup(); }
+});
 test("pending mutation reconciles after crash without applying twice", async () => {
   const h = harness(); try {
     h.crashAfterCAS(); await assert.rejects(h.engine.tick(), /connection lost/); assert.equal(h.changes, 1);
@@ -236,6 +282,29 @@ test("confirmed quality regression rolls back after two independent monitor batc
     h.advance(); await h.engine.tick(); assert.equal(h.current.model, "new");
     h.advance(); await h.engine.tick(); assert.equal(h.current.model, "old"); assert.equal(h.changes, 2);
     assert.ok(h.engine.history().audit.some(entry => entry.action === "rolled-back"));
+  } finally { h.cleanup(); }
+});
+test("dry-run preserves a pending rollback without writing and automatic mode resumes it", async () => {
+  const h = harness();
+  try {
+    await h.engine.tick();
+    h.quality(request => request.launch.model === "new" ? "weak" : "good");
+    h.advance();
+    await h.engine.tick();
+    h.restart({ ...policy, mode: "dry-run" });
+    h.advance();
+    await h.engine.tick();
+    assert.equal(h.engine.history().rounds[0]?.status, "rolling-back");
+    h.restart({ ...policy, mode: "dry-run" });
+    await h.engine.tick();
+    assert.equal(h.engine.history().rounds[0]?.status, "rolling-back");
+    assert.equal(h.current.model, "new");
+    assert.equal(h.changes, 1);
+    h.restart();
+    await h.engine.tick();
+    assert.equal(h.engine.history().rounds[0]?.status, "done");
+    assert.equal(h.current.model, "old");
+    assert.equal(h.changes, 2);
   } finally { h.cleanup(); }
 });
 test("retries authentication/quota failures boundedly and automatically rolls back repeated operational failures", async () => {
@@ -263,7 +332,7 @@ test("new catalog revisions are queued on later cadence", async () => {
   } finally { h.cleanup(); }
 });
 test("state directory cannot be opened by a second live engine", () => {
-  const h = harness(); try { assert.throws(() => new EvaluationEngine(h.directory, policy, { profiles: { get: async () => incumbent, compareAndSet: async () => false }, catalog: { discover: async () => [] }, runner: { run: async () => ({ output: "", latencyMs: 1 }) }, scorer: { score: async () => ({ materialRecall: 1, severityRecall: 1, falsePositives: 0, uncertain: false }) }, suites: [suite] }), /live scheduler/); } finally { h.cleanup(); }
+  const h = harness(); try { assert.throws(() => new EvaluationEngine(h.directory, policy, { profiles: { get: async () => incumbent, compareAndSet: async () => false }, catalog: { discover: async () => [] }, runner: { run: async () => ({ output: "", latencyMs: 1 }) }, scorer: { score: async () => ({ materialRecall: 1, severityRecall: 1, falsePositives: 0, uncertain: false }) }, suites: [suite], authorizeLaunch: async () => true, shouldPause: async () => false }), /live scheduler/); } finally { h.cleanup(); }
 });
 test("launch snapshot includes harness settings but excludes unrelated saved metadata", () => {
   assert.deepEqual(launchOf(incumbent), { provider: "codex", model: "old", modeId: "plan", systemPrompt: "Review carefully", options: { sandbox: "readonly" } });
@@ -343,7 +412,7 @@ test("authorization callback rejects an elevated candidate or committee before s
       catalog: { discover: async () => [{ launch, revision: "one", permissionBoundary: role.permissionBoundary }] },
       runner: { run: async () => { throw new Error("Should never launch"); } },
       scorer: { score: async () => ({ materialRecall: 1, severityRecall: 1, falsePositives: 0, uncertain: false }) },
-      suites: [suite], now: () => 10000, authorizeLaunch: async () => false,
+      suites: [suite], now: () => 10000, authorizeLaunch: async () => false, shouldPause: async () => false,
     });
     try { await replacement.tick(); assert.equal(replacement.history().jobs.length, 0); assert.ok(replacement.history().audit.some(entry => entry.action === "permission-blocked")); } finally { replacement.close(); }
   } finally { h.cleanup(); }

@@ -83,6 +83,7 @@ const cost = z.number().nonnegative();
 const positiveCount = z.number().int().positive();
 const dateTime = z.iso.datetime({ offset: true });
 const cacheSchema = z.object({ fetchedAt: z.number().int().nonnegative(), body: z.string().max(sourceByteLimit) }).strict();
+// Keep the BOM while decoding so configured digests still cover the exact source bytes.
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 const kodusSchema = z.object({
@@ -103,7 +104,7 @@ function addUnique(scores: Map<string, PublishedScore>, id: string, row: Publish
 }
 
 function parseKodus(body: string): PublishedBoard {
-  const data = kodusSchema.parse(JSON.parse(body));
+  const data = kodusSchema.parse(JSON.parse(body.replace(/^\uFEFF/, "")));
   const scores = new Map<string, PublishedScore>();
   for (const model of data.models) {
     if (model.mode !== "balanced" || model.pullRequests !== data.measuredOn.pullRequests || model.bugsTotal !== data.measuredOn.confirmedBugs) continue;
@@ -146,6 +147,7 @@ function parseIronbee(body: string, pinned: boolean): PublishedBoard {
     const row = ironbeeRow.parse(raw);
     // The report counts PRs across three repeats. Skip partial rows rather than comparing samples.
     if (row.repeats !== 3 || row.prs !== 150) continue;
+    if (row.f2_ci_low > row.f2_ci_high) throw new Error(`Inverted confidence interval for ${row.model}@${row.tier}`);
     addUnique(scores, `${row.model}@${row.tier}`, {
       model: row.model, score: row.f2, recall: row.recall, precision: row.precision,
       costPerReview: row.cost_per_pr, uncachedCostPerReview: row.cost_uncached_per_pr,

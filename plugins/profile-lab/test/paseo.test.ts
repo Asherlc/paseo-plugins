@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import type { PaseoApi } from "@getpaseo/client";
 import { PaseoToProfileStoreAdapter, PaseoToCatalogAdapter } from "../server/paseo.ts";
@@ -98,15 +98,16 @@ test("catalog refuses unapproved providers or permission mappings", async () => 
 
 // These tests execute the production launch adapter, including its SDK wire identity,
 // rather than substituting an engine-level deterministic runner.
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { PaseoToRunnerAdapter, type EvaluationRuntime } from "../server/paseo.ts";
 import type { RunRequest } from "../server/contracts.ts";
 
-async function runnerFixture(status: "idle" | "timeout" | "error" = "idle", refreshError = false) {
+async function runnerFixture(context: TestContext, status: "idle" | "timeout" | "error" = "idle", refreshError = false) {
   const root = await mkdtemp(join(tmpdir(), "profile-lab-adapter-test-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
   let created: Parameters<EvaluationRuntime["agents"]["create"]>[0] | undefined;
   let archived = 0;
   let workspaceArchived = 0;
@@ -121,14 +122,14 @@ async function runnerFixture(status: "idle" | "timeout" | "error" = "idle", refr
     agents: { async create(options) { z.uuid().parse(options.agentId); created = options; return agent; }, ref: () => agent },
     workspaces: { async archive() { workspaceArchived++; return { requestId: "archive", workspaceId: "isolated-workspace", archivedAt: "2026-12-10", error: null }; } },
   };
-  return { runner: new PaseoToRunnerAdapter(runtime, { runRoot: root }), created: () => created, archived: () => archived, workspaceArchived: () => workspaceArchived };
+  return { root, runner: new PaseoToRunnerAdapter(runtime, { runRoot: root }), created: () => created, archived: () => archived, workspaceArchived: () => workspaceArchived };
 }
 const runRequest: RunRequest = { jobId: "fixture-matched-run", attempt: 1,
   launch: { provider: "claude", model: "sonnet", modeId: "plan", thinkingOptionId: "high", systemPrompt: "Review carefully", options: { fast_mode: false } },
   fixture: { id: "clean", input: "Pinned diff and original brief", partition: "screen" }, timeoutMs: 1000 };
 
-test("production runner uses SDK-valid stable UUIDs and full launch, records usage, archives session", async () => {
-  const fixture = await runnerFixture();
+test("production runner uses SDK-valid stable UUIDs and full launch, records usage, archives session", async context => {
+  const fixture = await runnerFixture(context);
   const result = await fixture.runner.run(runRequest);
   const created = fixture.created();
   assert.ok(created);
@@ -145,19 +146,35 @@ test("production runner uses SDK-valid stable UUIDs and full launch, records usa
   assert.equal(fixture.workspaceArchived(), 1);
   await fixture.runner.run(runRequest);
   assert.equal(fixture.created()?.agentId, created.agentId);
+  assert.equal(fixture.created()?.cwd, created.cwd);
+});
+
+test("runner rejects symlink input and preserves the linked file", async context => {
+  const fixture = await runnerFixture(context);
+  await fixture.runner.run(runRequest);
+  const created = fixture.created();
+  assert.ok(created);
+  const input = join(created.cwd, "REVIEW_INPUT.md");
+  const unrelated = join(fixture.root, "test-fixture.txt");
+  await writeFile(unrelated, "Unrelated fixture");
+  await unlink(input);
+  await symlink(unrelated, input);
+  await assert.rejects(fixture.runner.run(runRequest), { code: "ELOOP" });
+  assert.equal(await readFile(unrelated, "utf8"), "Unrelated fixture");
+  assert.equal(fixture.archived(), 1);
 });
 
 for (const status of ["timeout", "error"] satisfies ("timeout" | "error")[]) {
-  test(`production runner closes ${status} provider session without waiting for a person`, async () => {
-    const fixture = await runnerFixture(status);
+  test(`production runner closes ${status} provider session without waiting for a person`, async context => {
+    const fixture = await runnerFixture(context, status);
     await assert.rejects(fixture.runner.run(runRequest), new RegExp(status));
     assert.equal(fixture.archived(), 1);
     assert.equal(fixture.workspaceArchived(), 1);
   });
 }
 
-test("unknown prior-attempt state prevents another inference launch", async () => {
-  const fixture = await runnerFixture("idle", true);
+test("unknown prior-attempt state prevents another inference launch", async context => {
+  const fixture = await runnerFixture(context, "idle", true);
   await assert.rejects(fixture.runner.run({ ...runRequest, attempt: 2 }), /Connection outcome unknown/);
   assert.equal(fixture.created(), undefined);
 });

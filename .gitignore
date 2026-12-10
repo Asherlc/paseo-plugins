@@ -7,3 +7,7 @@ plugins/profile-lab/results/
 plugins/profile-lab/**/*.sqlite
 plugins/profile-lab/**/*.sqlite-shm
 plugins/profile-lab/**/*.sqlite-wal
+plugins/profile-lab/state/
+plugins/profile-lab/runs/
+plugins/profile-lab/config.json
+plugins/profile-lab/report.json

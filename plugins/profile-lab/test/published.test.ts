@@ -31,11 +31,13 @@ const hash = (body: string) => createHash("sha256").update(body).digest("hex");
 test("reads pinned published results, compares within one harness and retains contradictory results and costs", async () => {
   const directory = await mkdtemp(join(tmpdir(), "profile-lab-published-"));
   try {
-    await writeFile(join(directory, "kodus.json"), kodus);
-    await writeFile(join(directory, "ironbee.csv"), ironbee);
+    const kodusSnapshot = `\uFEFF${kodus}`;
+    const ironbeeSnapshot = `\uFEFF${ironbee}`;
+    await writeFile(join(directory, "kodus.json"), kodusSnapshot);
+    await writeFile(join(directory, "ironbee.csv"), ironbeeSnapshot);
     const sources = publishedSourcesSchema.parse([
-      { kind: "kodus", models: kodusModels, snapshot: { path: "kodus.json", sha256: hash(kodus) } },
-      { kind: "ironbee", models: ironbeeModels, snapshot: { path: "ironbee.csv", sha256: hash(ironbee) } },
+      { kind: "kodus", models: kodusModels, snapshot: { path: "kodus.json", sha256: hash(kodusSnapshot) } },
+      { kind: "ironbee", models: ironbeeModels, snapshot: { path: "ironbee.csv", sha256: hash(ironbeeSnapshot) } },
     ]);
     const evidence = await loadPublishedReviewEvidence(sources, {
       cacheDirectory: directory, baseDirectory: directory, fetcher: async () => { throw new Error("Pinned snapshots must not fetch"); },
@@ -99,11 +101,27 @@ test("a corrupt snapshot or invalid source does not contribute evidence", async 
   try {
     await writeFile(join(directory, "kodus.json"), "{}");
     const sources = publishedSourcesSchema.parse([{ kind: "kodus", models: kodusModels, snapshot: { path: "kodus.json", sha256: hash(kodus) } }]);
-    const result = await loadPublishedReviewEvidence(sources, { baseDirectory: directory, cacheDirectory: directory });
+    const result = await loadPublishedReviewEvidence(sources, {
+      baseDirectory: directory, cacheDirectory: directory, fetcher: async () => { throw new Error("Pinned snapshots must not fetch"); },
+    });
     assert.match(result.diagnostics[0], /SHA-256/);
     assert.equal(result.compare(sonnet, glm).verdict, "unmatched");
     assert.equal(publishedSourcesSchema.safeParse([{ kind: "ironbee", models: kodusModels }]).success, false);
     assert.equal(publishedSourcesSchema.safeParse([...sources, ...sources]).success, false);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("inverted confidence intervals do not contribute published evidence", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "profile-lab-published-"));
+  try {
+    const invalid = ironbee.replace(",0.605,0.682,", ",0.682,0.605,");
+    await writeFile(join(directory, "ironbee.csv"), invalid);
+    const sources = publishedSourcesSchema.parse([{ kind: "ironbee", models: ironbeeModels, snapshot: { path: "ironbee.csv", sha256: hash(invalid) } }]);
+    const result = await loadPublishedReviewEvidence(sources, {
+      baseDirectory: directory, cacheDirectory: directory, fetcher: async () => { throw new Error("Pinned snapshots must not fetch"); },
+    });
+    assert.match(result.diagnostics[0], /Inverted confidence interval/);
+    assert.equal(result.compare(sonnet, glm).verdict, "unmatched");
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 

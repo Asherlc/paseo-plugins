@@ -3,7 +3,7 @@ import { readFile, realpath, stat } from "node:fs/promises";
 import { z } from "zod";
 import type { EvaluationScore, ReviewCase, Scorer, Suite } from "./contracts.ts";
 
-const scoringRubricVersion = "counterexample-v1.1";
+const scoringRubricVersion = "counterexample-v1.2";
 const text = z.string().min(1).max(32_000);
 const behaviorValue = z.union([z.boolean(), z.number().finite(), z.string().max(1000), z.null()]);
 const counterexampleSchema = z.record(z.string().max(100), z.union([behaviorValue, z.array(behaviorValue).max(100)]));
@@ -118,6 +118,51 @@ function equal(left: unknown, right: unknown): boolean {
   return a.length === b.length && a.every(([key, value], index) => b[index]?.[0] === key && equal(value, b[index]?.[1]));
 }
 
+function hasTruthAddition(fixture: Fixture): boolean {
+  const lines = fixture.diff.split(/\r?\n/);
+  const quote = fixture.truth.quote.trim();
+  const hunkHeader = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/;
+  if (!lines.some((line) => /^(?:diff --git |--- |\+\+\+ |@@ )/.test(line))) {
+    // Headerless snippets carry the added text but no file or line offset.
+    return lines.some((line) => line.startsWith("+") && line.slice(1).trim() === quote);
+  }
+  let file = fixture.file;
+  let lineNumber = 0;
+  let remainingLines = 0;
+  for (const line of lines) {
+    const hunk = hunkHeader.exec(line);
+    if (hunk) {
+      lineNumber = Number(hunk[1]);
+      remainingLines = hunk[2] === undefined ? 1 : Number(hunk[2]);
+    } else if (remainingLines > 0 && (line.startsWith("+") || line.startsWith(" "))) {
+      if (line.startsWith("+") && file === fixture.file && lineNumber === fixture.truth.line && line.slice(1).trim() === quote) return true;
+      lineNumber++;
+      remainingLines--;
+    } else if (line.startsWith("diff --git ")) {
+      file = "/dev/null";
+      remainingLines = 0;
+    } else if (remainingLines === 0 && line.startsWith("+++ ")) {
+      const path = line.slice(4).split("\t", 1)[0];
+      file = path.replace(/^b\//, "");
+    }
+  }
+  return false;
+}
+
+function validateProbes(fixture: Fixture, id: string) {
+  const { probes, clean } = fixture.truth;
+  if (!probes?.length) throw new Error(`Private probe-table has no probes: ${id}`);
+  const inputs = new Set<string>();
+  for (const { input } of probes) {
+    const key = JSON.stringify(Object.keys(input).sort().map((field) => [field, input[field]]));
+    if (inputs.has(key)) throw new Error(`Duplicate private probe input: ${id}`);
+    inputs.add(key);
+  }
+  if (clean === probes.some(({ expected, actual }) => !equal(expected, actual))) {
+    throw new Error(`Private probe-table contradicts its clean label: ${id}`);
+  }
+}
+
 export type SuiteFile = { path: string; sha256: string };
 
 /** Loads truth into the daemon only. The returned suite contains public input strings. */
@@ -138,8 +183,8 @@ export async function loadSuites(files: SuiteFile[]): Promise<{ suites: Suite[];
     const cases: ReviewCase[] = document.cases.map((fixture) => {
       const id = `${document.id}@${document.version}/${fixture.id}`;
       if (truths.has(id)) throw new Error(`Duplicate fixture ID: ${id}`);
-      if (!fixture.diff.includes(fixture.truth.quote)) throw new Error(`Truth quote absent from diff: ${id}`);
-      if (fixture.truth.validator === "probe-table" && !fixture.truth.probes?.length) throw new Error(`Private probe-table has no probes: ${id}`);
+      if (!hasTruthAddition(fixture)) throw new Error(`Truth quote must identify an added line: ${id}`);
+      if (fixture.truth.validator === "probe-table") validateProbes(fixture, id);
       if (!supportedValidators.has(fixture.truth.validator)) throw new Error(`Unsupported validator: ${fixture.truth.validator}`);
       const input = prompt(fixture);
       truths.set(id, { fixture, input });
@@ -170,14 +215,14 @@ class EvidenceScorer implements Scorer {
     let falsePositives = 0;
     let uncertain = false;
     for (const finding of response.data.findings) {
-      if (finding.file !== fixture.file || finding.line !== fixture.truth.line || finding.quote.trim() !== fixture.truth.quote.trim() || fixture.truth.clean || matched) {
+      if (finding.file !== fixture.file || finding.line !== fixture.truth.line || finding.quote.trim() !== fixture.truth.quote.trim()) {
         falsePositives++;
         continue;
       }
       let reproduction: Probe | undefined;
       try { reproduction = reproduce(fixture.truth.validator, finding.input, fixture.truth.probes); } catch { falsePositives++; continue; }
       if (!reproduction) { uncertain = true; falsePositives++; continue; }
-      if (!equal(reproduction.expected, reproduction.actual) && equal(reproduction.expected, finding.expected) && equal(reproduction.actual, finding.actual)) matched = true;
+      if (!fixture.truth.clean && !matched && !equal(reproduction.expected, reproduction.actual) && equal(reproduction.expected, finding.expected) && equal(reproduction.actual, finding.actual)) matched = true;
       else falsePositives++;
     }
     return { materialRecall: fixture.truth.material && !fixture.truth.clean ? Number(matched) : 1, severityRecall: fixture.truth.clean ? 1 : Number(matched), falsePositives, uncertain, materialExpected: baseline.materialExpected, materialFound: baseline.materialExpected * Number(matched), severityExpected: baseline.severityExpected, severityFound: baseline.severityExpected * Number(matched) };

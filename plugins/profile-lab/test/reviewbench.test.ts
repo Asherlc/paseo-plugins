@@ -55,7 +55,7 @@ test("requires the verified upstream revision, unique case IDs, and a scoring al
 });
 
 const installedCheckout = process.env.PROFILE_LAB_REVIEWBENCH_CHECKOUT;
-test("runs the real upstream scorer on a pinned public PR with network disabled", { skip: !installedCheckout }, async () => {
+test("runs the real upstream scorer on a pinned public PR with empty findings", { skip: !installedCheckout }, async () => {
   if (!installedCheckout) return;
   const workspace = await mkdtemp(join(tmpdir(), "profile-lab-reviewbench-smoke-"));
   try {

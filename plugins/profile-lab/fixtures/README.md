@@ -1,6 +1,6 @@
 # Synthetic review suite v1
 
-`review-v1.json` is original, synthetic public code written for Profile Lab. It contains four screening cases and eight independent confirmation cases: access control, retry boundaries, zero-valued page indexes, tenant isolation, session expiry, fee arithmetic, inventory boundaries, comparator direction and clean controls. Its companion SHA-256 file pins every input and hidden answer. The loader requires the configured digest to match; a changed suite is a new evidence population.
+`review-v1.json` is original, synthetic public code written for Profile Lab. It contains four screening cases and eight independent confirmation cases: access control, retry boundaries, zero-valued page indexes, tenant isolation, session expiry, fee arithmetic, inventory boundaries, comparator direction and clean controls. Its companion SHA-256 file pins the public inputs and reference answers. The loader requires the configured digest to match. A changed suite is a new evidence population. Use this suite for smoke testing only. Its public answers make it ineligible for automatic promotion.
 
 Only the public brief, context, diff and response contract are sent to the evaluated profile. The daemon retains the `truth` object and validators. Never put this directory, scorer source, state, or private suites in an evaluated agent's working directory. A filesystem sandbox is required for profiles with tools; a workspace path alone does not isolate hidden answers.
 
@@ -10,7 +10,7 @@ Malformed or free-form outputs are marked uncertain. They cannot support promoti
 
 ## Private local suites
 
-Store private JSON outside the checkout, with directory mode 0700 and file mode 0600. Configure its absolute path and SHA-256 digest. Every private case should specify `allowedProviders` so it cannot be sent to an unapproved backend. The daemon intersects these with the role's provider allowlist. Do not commit proprietary diffs, local host configuration or results.
+Store private JSON outside the checkout, with directory mode 0700 and file mode 0600. Configure its absolute path and SHA-256 digest. For case-level restrictions, each private case must specify `allowedProviders`. The daemon intersects that list with the role's provider allowlist. A case that omits it uses the role allowlist alone. Do not commit proprietary diffs, local host configuration or results.
 
 Use the same top-level `{id, version, cases}` schema as `review-v1.json`. Each case has a globally unique id within the suite, partition `screen` or `confirm`, original brief, complete diff, source file path, context, and hidden `truth`. Both partitions are required. Use independent underlying behaviors in confirmation, not cosmetic copies of the screen cases.
 

@@ -1,6 +1,6 @@
 /** Opt-in smoke test. The isolated daemon must be seeded with exactly these test IDs. */
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createPaseoClient } from "@getpaseo/client";
@@ -22,6 +22,7 @@ try {
   const before = await store.get("profile-lab-isolated-integration");
   assert.ok(before);
   const other = await store.get("profile-lab-isolated-other");
+  assert.ok(other);
   let clock = Date.now();
   let degraded = false;
   const policy: LabPolicy = {
@@ -35,6 +36,8 @@ try {
   const state = await mkdtemp(join(tmpdir(), "profile-lab-sdk-state-"));
   const engine = new EvaluationEngine(state, policy, {
     profiles: store, now: () => clock,
+    authorizeLaunch: async (source, destination) => source.provider === destination.provider,
+    shouldPause: async () => false,
     catalog: { async discover() { return [{ launch: { provider: "codex", model: "isolated-challenger", modeId: "auto" }, revision: "test-v1", permissionBoundary: "isolated" }]; } },
     suites: [{ id: "sdk-fixtures", version: "1", cases: [{ id: "s", input: "s", partition: "screen" }, { id: "c1", input: "c1", partition: "confirm" }, { id: "c2", input: "c2", partition: "confirm" }] }],
     runner: { async run(request) { return { output: request.launch.model === "isolated-challenger" ? degraded ? "0" : "1" : "0.5", latencyMs: 1, inferenceCost: 0.001 }; } },
@@ -52,7 +55,6 @@ try {
     assert.ok(history.audit.some(entry => entry.action === "promoted"));
     assert.ok(history.audit.some(entry => entry.action === "rolled-back"));
     const report = { endpoint, promoted: true, rolledBack: true, notesPreserved: true, unrelatedProfilePreserved: true, stateDirectory: state, audit: history.audit };
-    await writeFile("/tmp/profile-lab-sdk-verification.json", JSON.stringify(report, null, 2));
     console.log(JSON.stringify(report));
-  } finally { engine.close(); }
+  } finally { engine.close(); await rm(state, { recursive: true, force: true }); }
 } finally { await client.close(); }

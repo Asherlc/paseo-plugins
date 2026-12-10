@@ -89,6 +89,6 @@ export type EngineDependencies = {
     canReplaceScreening?: boolean;
   };
   now?: () => number;
-  shouldPause?: () => Promise<boolean>;
-  authorizeLaunch?: (source: Launch, destination: Launch) => Promise<boolean>;
+  shouldPause: () => Promise<boolean>;
+  authorizeLaunch: (source: Launch, destination: Launch) => Promise<boolean>;
 };

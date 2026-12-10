@@ -50,7 +50,7 @@ const canonical = (value: unknown): unknown => {
   return value;
 };
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(canonical(value))).digest("hex");
-const equal = (a: unknown, b: unknown) => hash(a) === hash(b);
+const equal = (a: unknown, b: unknown) => a === undefined || b === undefined ? a === b : hash(a) === hash(b);
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 /** One durable host-local scheduler. All external changes have a saved intent and an exact snapshot. */
@@ -63,9 +63,17 @@ export class EvaluationEngine {
   #closed = false;
   #owner = crypto.randomUUID();
   constructor(directory: string, policy: LabPolicy, dependencies: EngineDependencies) {
-    validatePolicy(policy);
     this.#policy = structuredClone(policy);
     this.#dependencies = dependencies;
+    validatePolicy(policy);
+    for (const role of policy.roles) {
+      const suite = this.#suite(role);
+      validateSuite(suite);
+      const screenCount = suite.cases.filter(fixture => fixture.partition === "screen").length;
+      if ((suite.cases.length - screenCount) * role.confirmationRepeats <= screenCount * role.screenRepeats) {
+        throw new Error(`Confirmation for ${role.id} must contain more independent runs than screening`);
+      }
+    }
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const path = join(directory, "evaluations.sqlite");
     this.#database = new DatabaseSync(path);
@@ -88,7 +96,7 @@ export class EvaluationEngine {
     for (const job of this.#state.jobs.filter(job => job.status === "running")) {
       const attempt = job.attempts.at(-1);
       if (attempt) { attempt.finishedAt = this.#now(); attempt.error = "Scheduler interrupted; remote outcome and spend unknown"; }
-      job.status = job.attempts.length < policy.maxAttempts ? "queued" : "failed";
+      job.status = job.side !== "aggregate" && job.attempts.length < policy.maxAttempts ? "queued" : "failed";
       job.readyAt = this.#now() + policy.retryDelayMs;
       this.#audit("interrupted", `Retained spend reservation for interrupted job ${job.id}`, job.roundId);
     }
@@ -103,7 +111,7 @@ export class EvaluationEngine {
       await this.#discover();
       let launched = 0;
       while (launched < this.#policy.tickRunLimit) {
-        if (await this.#dependencies.shouldPause?.()) break;
+        if (await this.#dependencies.shouldPause()) break;
         await this.#advance();
         const job = this.#nextJob();
         if (!job) break;
@@ -137,7 +145,7 @@ export class EvaluationEngine {
   #nextJob(): Job | undefined {
     const rounds = new Map(this.#state.rounds.map(round => [round.id, round]));
     const now = this.#now();
-    const queued = this.#state.jobs.filter(job => job.status === "queued" && job.readyAt <= now && rounds.get(job.roundId)?.status === job.phase);
+    const queued = this.#state.jobs.filter(job => job.side !== "aggregate" && job.status === "queued" && job.readyAt <= now && rounds.get(job.roundId)?.status === job.phase);
     queued.sort((a, b) => phasePriority[b.phase] - phasePriority[a.phase]
       || (rounds.get(b.roundId)?.publishedEvidence?.priority ?? 0) - (rounds.get(a.roundId)?.publishedEvidence?.priority ?? 0));
     return queued.find(job => {
@@ -155,21 +163,15 @@ export class EvaluationEngine {
       const incumbent = await this.#dependencies.profiles.get(role.profileId);
       if (!incumbent) { this.#audit("discovery-skipped", `Saved profile ${role.profileId} is missing`); continue; }
       if (!role.allowedProviders.includes(incumbent.provider) || role.referenceCommittee?.some(member => !role.allowedProviders.includes(member.provider))) { this.#audit("provider-blocked", `Incumbent provider ${incumbent.provider} is not approved`); continue; }
-      if (this.#dependencies.authorizeLaunch) {
-        let committeeApproved = true;
-        for (const member of role.referenceCommittee ?? []) if (!await this.#dependencies.authorizeLaunch(launchOf(incumbent), member)) committeeApproved = false;
-        if (!committeeApproved) { this.#audit("permission-blocked", "Reference committee would cross the incumbent authorization boundary"); continue; }
-      }
+      const incumbentLaunch = launchOf(incumbent);
+      const committeeApprovals = await Promise.all((role.referenceCommittee ?? []).map(member => this.#dependencies.authorizeLaunch(incumbentLaunch, member)));
+      if (committeeApprovals.includes(false)) { this.#audit("permission-blocked", "Reference committee would cross the incumbent authorization boundary"); continue; }
       const suite = this.#suite(role);
-      validateSuite(suite);
       const screenCount = suite.cases.filter(fixture => fixture.partition === "screen").length;
-      const confirmCount = suite.cases.length - screenCount;
-      if (confirmCount * role.confirmationRepeats <= screenCount * role.screenRepeats) throw new Error("Confirmation must contain more independent runs than screening");
       let candidates: Candidate[];
       try { candidates = await this.#dependencies.catalog.discover(role, incumbent); }
       catch (error) { this.#audit("catalog-error", errorText(error)); this.#state.nextDiscovery[role.id] = this.#now() + this.#policy.retryDelayMs; continue; }
       this.#state.nextDiscovery[role.id] = this.#now() + role.cadenceMs;
-      const incumbentLaunch = launchOf(incumbent);
       const policyHash = hash(role);
       const suiteHash = hash(suite);
       const attemptedPlans = new Map<string, number>();
@@ -195,7 +197,7 @@ export class EvaluationEngine {
       let queued = 0;
       for (const { candidate, publishedEvidence, screening, planKey } of plans) {
         if (role.maxCandidatesPerDiscovery !== undefined && queued >= role.maxCandidatesPerDiscovery) break;
-        if (this.#dependencies.authorizeLaunch && !await this.#dependencies.authorizeLaunch(incumbentLaunch, candidate.launch)) { this.#audit("permission-blocked", "Challenger would cross the incumbent authorization boundary"); continue; }
+        if (!await this.#dependencies.authorizeLaunch(incumbentLaunch, candidate.launch)) { this.#audit("permission-blocked", "Challenger would cross the incumbent authorization boundary"); continue; }
         if (suite.cases.some(fixture => fixture.allowedProviders && (!fixture.allowedProviders.includes(candidate.launch.provider) || !fixture.allowedProviders.includes(incumbent.provider) || role.referenceCommittee?.some(member => !fixture.allowedProviders?.includes(member.provider))))) { this.#audit("provider-blocked", `Suite provider approval excludes ${candidate.launch.provider} or ${incumbent.provider}`); continue; }
         const phase = screening === "local" ? "screen" : "confirm";
         const id = hash([planKey, Math.floor(this.#now() / role.cadenceMs)]);
@@ -315,50 +317,57 @@ export class EvaluationEngine {
       group.push(job); groups.set(key, group);
     }
     const aggregates: Job[] = [];
+    const suite = this.#suite(role);
     for (const [key, members] of groups) {
       const cached = this.#state.jobs.find(job => job.id === key);
-      if (cached) { aggregates.push(cached); continue; }
       const first = members[0];
       if (!first) continue;
-      const aggregate: Job = { ...first, id: key, side: "aggregate", memberIndex: undefined, attempts: [], status: "failed" };
-      const suite = this.#suite(role);
-      const fixture = suite.cases.find(fixture => fixture.id === first.fixtureId);
-      const lastResults = members.map(member => member.attempts.at(-1)?.result);
-      if (fixture && members.length === role.referenceCommittee?.length && members.every(member => member.status === "completed")) {
-        try {
-          const findings = new Map<string, unknown>();
-          for (const result of lastResults) {
-            if (!result) throw new Error("Missing committee output");
-            const response = z.object({ findings: z.array(z.unknown()).max(100) }).parse(JSON.parse(result.output));
-            for (const finding of response.findings) findings.set(hash(finding), finding);
-          }
-          const output = JSON.stringify({ findings: [...findings.values()] });
-          const attempts = members.flatMap(member => member.attempts);
-          const sumMetric = (metric: "inferenceCost" | "allowanceCost" | "inputTokens" | "outputTokens") => attempts.every(attempt => attempt.result?.[metric] !== undefined) ? attempts.reduce((total, attempt) => total + (attempt.result?.[metric] ?? 0), 0) : undefined;
-          const result = { output, latencyMs: attempts.reduce((total, attempt) => total + (attempt.result?.latencyMs ?? Math.max(0, (attempt.finishedAt ?? attempt.startedAt) - attempt.startedAt)), 0), inferenceCost: sumMetric("inferenceCost"), allowanceCost: sumMetric("allowanceCost"), inputTokens: sumMetric("inputTokens"), outputTokens: sumMetric("outputTokens") };
-          const judge = this.#judgeCost(suite, "aggregate");
-          if (judge !== undefined) {
-            if (!this.#canReserve([judge]) || await this.#dependencies.shouldPause?.()) return undefined;
-            this.#state.reservations.push({ at: this.#now(), cost: judge, kind: "judge" });
-            this.#save();
-          }
-          aggregate.attempts.push({ startedAt: this.#now(), finishedAt: this.#now(), result, score: scoreSchema.parse(await this.#dependencies.scorer.score(fixture, output)) });
-          aggregate.status = "completed";
-        } catch (error) {
-          aggregate.attempts.push({ startedAt: this.#now(), finishedAt: this.#now(), error: `Committee aggregation: ${errorText(error)}` });
-        }
-      }
-      this.#state.jobs.push(aggregate);
+      const aggregate: Job = cached ?? { ...first, id: key, side: "aggregate", memberIndex: undefined, attempts: [], status: "failed" };
+      if (!cached) this.#state.jobs.push(aggregate);
       aggregates.push(aggregate);
-      this.#save();
+      if (aggregate.status === "completed" || aggregate.attempts.length >= this.#policy.maxAttempts) continue;
+      const fixture = suite.cases.find(fixture => fixture.id === first.fixtureId);
+      if (!fixture || members.length !== role.referenceCommittee?.length || members.some(member => member.status !== "completed")) continue;
+      const judge = this.#judgeCost(suite, "aggregate");
+      if (aggregate.readyAt > this.#now() || (judge !== undefined && !this.#canReserve([judge])) || await this.#dependencies.shouldPause()) return undefined;
+      const attempt: z.infer<typeof attemptSchema> = { startedAt: this.#now() };
+      aggregate.attempts.push(attempt);
+      aggregate.status = "running";
+      try {
+        const findings = new Map<string, unknown>();
+        for (const member of members) {
+          const result = member.attempts.at(-1)?.result;
+          if (!result) throw new Error("Missing committee output");
+          const response = z.object({ findings: z.array(z.unknown()).max(100) }).parse(JSON.parse(result.output));
+          for (const finding of response.findings) findings.set(hash(finding), finding);
+        }
+        const output = JSON.stringify({ findings: [...findings.values()] });
+        const attempts = members.flatMap(member => member.attempts);
+        const sumMetric = (metric: "inferenceCost" | "allowanceCost" | "inputTokens" | "outputTokens") => attempts.every(attempt => attempt.result?.[metric] !== undefined) ? attempts.reduce((total, attempt) => total + (attempt.result?.[metric] ?? 0), 0) : undefined;
+        const result = { output, latencyMs: attempts.reduce((total, attempt) => total + (attempt.result?.latencyMs ?? Math.max(0, (attempt.finishedAt ?? attempt.startedAt) - attempt.startedAt)), 0), inferenceCost: sumMetric("inferenceCost"), allowanceCost: sumMetric("allowanceCost"), inputTokens: sumMetric("inputTokens"), outputTokens: sumMetric("outputTokens") };
+        if (judge !== undefined) this.#state.reservations.push({ at: this.#now(), cost: judge, kind: "judge" });
+        this.#save();
+        attempt.score = scoreSchema.parse(await this.#dependencies.scorer.score(fixture, output));
+        attempt.result = result;
+        aggregate.status = "completed";
+      } catch (error) {
+        attempt.error = `Committee aggregation: ${errorText(error)}`;
+        aggregate.status = "failed";
+        aggregate.readyAt = this.#now() + this.#policy.retryDelayMs;
+        this.#audit("run-error", `${aggregate.id} attempt ${aggregate.attempts.length}: ${attempt.error}`, round.id);
+      } finally {
+        attempt.finishedAt = this.#now();
+        this.#save();
+      }
+      if (aggregate.status === "failed" && aggregate.attempts.length < this.#policy.maxAttempts) return undefined;
     }
     this.#save();
     return summarize(aggregates);
   }
   #hold(round: Round, reason: string, completedComparison = false) { round.status = "held"; round.completedComparison = completedComparison; this.#audit("held", reason, round.id); this.#save(); }
   async #change(round: Round, role: RolePolicy, rollback: boolean) {
-    if (await this.#dependencies.shouldPause?.()) return;
-    if (this.#policy.mode === "dry-run") { this.#hold(round, "Dry run: sufficient evidence; saved profile would change in automatic mode", true); return; }
+    if (await this.#dependencies.shouldPause()) return;
+    if (!rollback && this.#policy.mode === "dry-run") { this.#hold(round, "Dry run: sufficient evidence; saved profile would change in automatic mode", true); return; }
     round.status = rollback ? "rolling-back" : "promoting";
     const qualifyingEvidence = round.screening === "published" ? "Published screening and matched local confirmation"
       : round.screening === "confirmation-only" ? "Matched upstream confirmation" : "Matched screening and independent confirmation";
@@ -367,7 +376,7 @@ export class EvaluationEngine {
     await this.#applyIntent(round, role);
   }
   async #applyIntent(round: Round, role: RolePolicy) {
-    if (await this.#dependencies.shouldPause?.()) return;
+    if (this.#policy.mode === "dry-run" || await this.#dependencies.shouldPause()) return;
     const rollback = round.status === "rolling-back";
     const before = rollback ? round.changedProfile : round.incumbent;
     if (!before) { this.#hold(round, "Missing profile snapshot"); return; }
@@ -387,7 +396,7 @@ export class EvaluationEngine {
     for (const round of this.#state.rounds) {
       if (!["promoting", "rolling-back"].includes(round.status)) continue;
       const role = this.#role(round);
-      if (!role || hash(role) !== round.policyHash || this.#policy.mode !== "automatic") { this.#hold(round, "Policy changed while a profile change was pending"); continue; }
+      if (!role || hash(role) !== round.policyHash || (round.status === "promoting" && this.#policy.mode !== "automatic")) { this.#hold(round, "Policy changed while a profile change was pending"); continue; }
       await this.#applyIntent(round, role);
     }
   }
@@ -432,7 +441,13 @@ function summarize(jobs: Job[]): ScoreSummary {
     }
     return mean(successes.map(run => kind === "material" ? run.score.materialRecall : run.score.severityRecall));
   };
-  return { count, failures: jobs.length - count, materialRecall: recall("material"), severityRecall: recall("severity"), falsePositives: mean(successes.map(run => run.score.falsePositives)), uncertain: successes.some(run => run.score.uncertain), latency: mean(jobs.map(job => job.attempts.reduce((total, attempt) => total + (attempt.result?.latencyMs ?? Math.max(0, (attempt.finishedAt ?? attempt.startedAt) - attempt.startedAt)), 0))), cost: jobs.every(job => job.attempts.every(attempt => attempt.result?.inferenceCost !== undefined)) ? mean(jobs.map(job => job.attempts.reduce((total, attempt) => total + (attempt.result?.inferenceCost ?? 0), 0))) : undefined };
+  // An aggregate's successful result already includes all member attempts. Judge retries are tracked separately.
+  const reviewAttempts = jobs.map(job => job.side === "aggregate" ? job.attempts.filter(attempt => attempt.result !== undefined) : job.attempts);
+  const latency = mean(reviewAttempts.map(attempts => attempts.reduce((total, attempt) => total + (attempt.result?.latencyMs ?? Math.max(0, (attempt.finishedAt ?? attempt.startedAt) - attempt.startedAt)), 0)));
+  const cost = reviewAttempts.every(attempts => attempts.every(attempt => attempt.result?.inferenceCost !== undefined))
+    ? mean(reviewAttempts.map(attempts => attempts.reduce((total, attempt) => total + (attempt.result?.inferenceCost ?? 0), 0)))
+    : undefined;
+  return { count, failures: jobs.length - count, materialRecall: recall("material"), severityRecall: recall("severity"), falsePositives: mean(successes.map(run => run.score.falsePositives)), uncertain: successes.some(run => run.score.uncertain), latency, cost };
 }
 function promotionVerdict(incumbent: ScoreSummary, challenger: ScoreSummary, role: RolePolicy, confirmation: boolean): string | undefined {
   if (incumbent.failures || challenger.failures) return "Operational failures make the comparison incomplete";
@@ -451,6 +466,8 @@ function promotionVerdict(incumbent: ScoreSummary, challenger: ScoreSummary, rol
 function validatePolicy(policy: LabPolicy) {
   const positive = [policy.periodMs, policy.periodRunLimit, policy.tickRunLimit, policy.concurrency, policy.maxAttempts, policy.reserveCostPerRun, policy.periodCostLimit];
   if (positive.some(value => !Number.isFinite(value) || value <= 0) || !Number.isInteger(policy.maxAttempts)) throw new Error("Invalid positive budget or scheduler policy");
+  if (policy.concurrency !== 1) throw new Error("Profile Lab runs one review at a time");
+  if (policy.reserveCostPerRun > policy.periodCostLimit) throw new Error("Per-run reservation exceeds the period cost limit");
   const ids = new Set<string>();
   for (const role of policy.roles) {
     if (ids.has(role.id)) throw new Error("Duplicate role ID"); ids.add(role.id);

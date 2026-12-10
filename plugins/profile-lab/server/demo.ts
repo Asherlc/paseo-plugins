@@ -1,4 +1,6 @@
 import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { publicDemoSuiteId } from "./config.ts";
 import { isDeepStrictEqual } from "node:util";
 import { EvaluationEngine } from "./engine.ts";
 import { loadSuites } from "./scoring.ts";
@@ -32,14 +34,14 @@ class DemonstrationRunner implements Runner {
 
 /** Runs the production scheduler and scorer against an isolated store, without profile writes. */
 export async function runDemo(directory: string) {
-  const path = new URL("../fixtures/review-v1.json", import.meta.url).pathname;
+  const path = fileURLToPath(new URL("../fixtures/review-v1.json", import.meta.url));
   const sha256 = (await readFile(new URL("../fixtures/review-v1.sha256", import.meta.url), "utf8")).trim();
   const { suites, scorer } = await loadSuites([{ path, sha256 }]);
   const profile: SavedProfile = { id: "demo-review", name: "Isolated review", notes: "A demonstration, never a live Paseo profile.", provider: demoProvider, model: demoIncumbent };
   let writes = 0;
   const policy: LabPolicy = {
     version: 1, mode: "dry-run", paused: false, periodMs: 86_400_000, periodRunLimit: 100, tickRunLimit: 100, concurrency: 1, maxAttempts: 1, retryDelayMs: 1000, reserveCostPerRun: 0.01, periodCostLimit: 2,
-    roles: [{ id: "routine-pr-review", profileId: profile.id, suiteId: "synthetic-pr-review", allowedProviders: [demoProvider], permissionBoundary: demoBoundary, cadenceMs: 3_600_000, timeoutMs: 1000, screenRepeats: 1, confirmationRepeats: 2, minMatched: 16, minRecall: 1, minSeverityRecall: 1, maxFalsePositives: 0, minImprovement: 0.1, maxCostRatio: 1, maxLatencyRatio: 1, requireCost: true, rollbackFailures: 2, rollbackRecallDrop: 0.1 }],
+    roles: [{ id: "routine-pr-review", profileId: profile.id, suiteId: publicDemoSuiteId, allowedProviders: [demoProvider], permissionBoundary: demoBoundary, cadenceMs: 3_600_000, timeoutMs: 1000, screenRepeats: 1, confirmationRepeats: 2, minMatched: 16, minRecall: 1, minSeverityRecall: 1, maxFalsePositives: 0, minImprovement: 0.1, maxCostRatio: 1, maxLatencyRatio: 1, requireCost: true, rollbackFailures: 2, rollbackRecallDrop: 0.1 }],
   };
   const engine = new EvaluationEngine(directory, policy, {
     suites, scorer, runner: new DemonstrationRunner(),
@@ -48,6 +50,8 @@ export async function runDemo(directory: string) {
       async compareAndSet(id, expected) { if (id !== profile.id || !isDeepStrictEqual(profile, expected)) return false; writes++; throw new Error("Dry run must never write any profile"); },
     },
     catalog: { async discover() { return [{ launch: { provider: demoProvider, model: demoChallenger }, revision: "fixed-demo-v1", permissionBoundary: demoBoundary }]; } },
+    authorizeLaunch: async () => true,
+    shouldPause: async () => false,
     now: () => 1_800_000_000_000,
   });
   try {

@@ -10,7 +10,7 @@
       "npm",
       "ci",
       "--ignore-scripts",
-      "--include=dev"
+      "--omit=dev"
     ]
   ]
 }

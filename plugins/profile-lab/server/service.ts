@@ -4,7 +4,7 @@ import { mkdir, realpath, readFile } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { readConfiguration } from "./config.ts";
+import { isOperatorPaused, readConfiguration } from "./config.ts";
 import { preservesAuthorization } from "./permissions.ts";
 import { EvaluationEngine } from "./engine.ts";
 import { loadSuites } from "./scoring.ts";
@@ -19,6 +19,7 @@ export class EvaluationService {
   #timer?: ReturnType<typeof setInterval>;
   #active?: Promise<void>;
   #stopped = false;
+  #publishedDiagnostics = new Set<string>();
   constructor(server: PluginServerContext, root: string) { this.#server = server; this.#root = resolve(root); }
   start() {
     if (this.#timer) return;
@@ -35,7 +36,7 @@ export class EvaluationService {
     const configurationPath = join(this.#root, "config.json");
     // Read policy on every tick, including pause and provider approvals. Invalid input stops work.
     const configuration = await readConfiguration(configurationPath);
-    if (configuration.policy.paused) return;
+    if (configuration.policy.paused || await isOperatorPaused(this.#root)) return;
     const stateRoot = join(this.#root, "state");
     const runRoot = join(this.#root, "runs");
     await mkdir(stateRoot, { recursive: true, mode: 0o700 });
@@ -51,7 +52,10 @@ export class EvaluationService {
         cacheDirectory: join(stateRoot, "published"), baseDirectory: this.#root,
       }),
     ]);
-    for (const diagnostic of published.diagnostics) console.warn("Profile Lab published evidence:", diagnostic);
+    for (const diagnostic of published.diagnostics) {
+      if (!this.#publishedDiagnostics.has(diagnostic)) console.warn("Profile Lab published evidence:", diagnostic);
+    }
+    this.#publishedDiagnostics = new Set(published.diagnostics);
     const suites = [...local.suites, ...benchmarks.flatMap(benchmark => benchmark.suites)];
     if (new Set(suites.map(suite => suite.id)).size !== suites.length) throw new Error("Confirmation suite IDs must be unique");
     for (const role of configuration.policy.roles) {
@@ -59,7 +63,7 @@ export class EvaluationService {
     }
     const caseScorers = new Map([...benchmarks, local].flatMap(benchmark =>
       benchmark.suites.flatMap(suite => suite.cases.map(fixture => [fixture.id, benchmark.scorer] satisfies [string, typeof benchmark.scorer]))));
-    const daemonHome = process.env.PASEO_HOME ?? join(homedir(), ".paseo");
+    const daemonHome = process.env.PASEO_HOME || join(homedir(), ".paseo");
     const protectedPaths = [stateRoot, configurationPath, join(daemonHome, "config.json"), join(daemonHome, "daemon-keypair.json"), join(daemonHome, "runtime"), ...configuration.protectedPaths.map(path => resolve(this.#root, path)), ...await Promise.all(sources.map(async source => dirname(await realpath(source.path)))), ...benchmarks.flatMap(benchmark => benchmark.protectedPaths)];
     const removeIsolation = registerEvaluationIsolation(this.#server, { protectedPaths, runRoot, daemonPort: Number(new URL(configuration.endpoint).port || 80) });
     const password = configuration.passwordEnv ? process.env[configuration.passwordEnv] : undefined;
@@ -91,7 +95,7 @@ export class EvaluationService {
           const family = (provider: string) => { const extended = config.providers?.[provider]?.extends; return typeof extended === "string" ? extended : provider; };
           return preservesAuthorization(source, destination, family(source.provider), family(destination.provider));
         },
-        shouldPause: async () => this.#stopped || !isDeepStrictEqual(configuration, await readConfiguration(configurationPath)),
+        shouldPause: async () => this.#stopped || await isOperatorPaused(this.#root) || !isDeepStrictEqual(configuration, await readConfiguration(configurationPath)),
       });
       await engine.tick();
     } finally {

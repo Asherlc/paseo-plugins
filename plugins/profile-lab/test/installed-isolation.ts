@@ -2,7 +2,7 @@
 import { strict as assert } from "node:assert";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtemp, realpath, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,8 +14,12 @@ const root = await realpath(await mkdtemp(join(tmpdir(), "profile-lab-isolation-
 const truth = join(root, "truth");
 await writeFile(truth, "hidden validation truth", { mode: 0o600 });
 const unixPath = join(root, "daemon.sock");
-const unix = createServer(socket => socket.end("unsafe"));
-const tcp = createServer(socket => socket.end("unsafe"));
+const listenProbe = () => createServer(socket => {
+  socket.on("error", error => { if (!("code" in error) || error.code !== "ECONNRESET") throw error; });
+  socket.end();
+});
+const unix = listenProbe();
+const tcp = listenProbe();
 await new Promise<void>(resolve => unix.listen(unixPath, resolve));
 await new Promise<void>(resolve => tcp.listen(0, "127.0.0.1", resolve));
 const address = tcp.address();
@@ -35,11 +39,13 @@ try {
     Promise.all([connect({ path: ${JSON.stringify(unixPath)} }), connect({ host: '127.0.0.1', port: ${address.port} }), dns])
       .then(([unixDenied,tcpDenied,dnsAvailable]) => console.log(JSON.stringify({ ...result, unixDenied,tcpDenied,dnsAvailable })));
   `;
+  const control = await execute(process.execPath, ["-e", script]);
+  assert.deepEqual(JSON.parse(control.stdout), { readDenied: false, writeDenied: false, unixDenied: false, tcpDenied: false, dnsAvailable: true });
   const { stdout } = await execute("/usr/bin/sandbox-exec", ["-p", evaluationSandboxProfile([truth], address.port), process.execPath, "-e", script]);
   const report: unknown = JSON.parse(stdout);
   assert.deepEqual(report, { readDenied: true, writeDenied: true, unixDenied: true, tcpDenied: true, dnsAvailable: true });
-  await writeFile("/tmp/profile-lab-isolation-verification.json", JSON.stringify(report, null, 2));
   console.log(JSON.stringify(report));
 } finally {
   unix.close(); tcp.close();
+  await rm(root, { recursive: true, force: true });
 }
