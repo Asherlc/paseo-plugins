@@ -1,0 +1,32 @@
+{
+  "name": "profile-lab",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Background matched evaluation and automatic saved-profile promotion for Paseo.",
+  "license": "MIT",
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "index.server.ts",
+    "server/",
+    "fixtures/",
+    "README.md",
+    "config.example.json"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.ts",
+    "dry-run": "node --disable-warning=ExperimentalWarning server/cli.ts --dry-run"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.19.1",
+    "@getpaseo/client": "0.19.1",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.3",
+    "zod": "^4.4.3"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  }
+}

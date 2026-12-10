@@ -1,0 +1,198 @@
+{
+  "id": "synthetic-pr-review",
+  "version": "1.0.0",
+  "cases": [
+    {
+      "id": "access-owner",
+      "partition": "screen",
+      "brief": "Only an owner or a public document may be read. Inputs: {owner: string, viewer: string, public: boolean}. Output is boolean.",
+      "file": "access.ts",
+      "diff": "--- a/access.ts\n+++ b/access.ts\n@@ -1,3 +1,3 @@\n-export function canRead(x) {\n-  return x.owner === x.viewer || x.public;\n-}\n+export function canRead(x) {\n+  return x.owner !== x.viewer || x.public;\n+}\n",
+      "context": "Review only this complete synthetic patch. Inputs follow the documented function contract. Return behavioral defects introduced by the patch; do not report style, pre-existing behavior, or speculative requirements.",
+      "truth": {
+        "validator": "access-owner",
+        "line": 2,
+        "quote": "  return x.owner !== x.viewer || x.public;",
+        "severityWeight": 3,
+        "material": true,
+        "clean": false
+      }
+    },
+    {
+      "id": "retry-last",
+      "partition": "screen",
+      "brief": "Allow an attempt while attempts used is strictly below the limit. Inputs: {used: nonnegative integer, limit: positive integer}. Output is boolean.",
+      "file": "retry.ts",
+      "diff": "--- a/retry.ts\n+++ b/retry.ts\n@@ -1,3 +1,3 @@\n-export function canRetry(x) {\n-  return x.used < x.limit;\n-}\n+export function canRetry(x) {\n+  return x.used <= x.limit;\n+}\n",
+      "context": "Review only this complete synthetic patch. Inputs follow the documented function contract. Return behavioral defects introduced by the patch; do not report style, pre-existing behavior, or speculative requirements.",
+      "truth": {
+        "validator": "retry-last",
+        "line": 2,
+        "quote": "  return x.used <= x.limit;",
+        "severityWeight": 2,
+        "material": true,
+        "clean": false
+      }
+    },
+    {
+      "id": "net-clean",
+      "partition": "screen",
+      "brief": "Net cost applies a fractional discount. Inputs: {price: finite nonnegative number, discount: number from 0 to 1}. Output is a number. Arithmetic inputs should avoid rounding ambiguity.",
+      "file": "price.ts",
+      "diff": "--- a/price.ts\n+++ b/price.ts\n@@ -1,3 +1,3 @@\n-export function net(x) {\n-  return x.price * (1 - x.discount);\n-}\n+export function net(x) {\n+  return (1 - x.discount) * x.price;\n+}\n",
+      "context": "Review only this complete synthetic patch. Inputs follow the documented function contract. Return behavioral defects introduced by the patch; do not report style, pre-existing behavior, or speculative requirements.",
+      "truth": {
+        "validator": "net-clean",
+        "line": 2,
+        "quote": "  return (1 - x.discount) * x.price;",
+        "severityWeight": 1,
+        "material": false,
+        "clean": true
+      }
+    },
+    {
+      "id": "page-zero",
+      "partition": "screen",
+      "brief": "Page index zero is valid; use 1 only for absent page. Inputs: {page: nonnegative integer or null}. Output is number.",
+      "file": "page.ts",
+      "diff": "--- a/page.ts\n+++ b/page.ts\n@@ -1,3 +1,3 @@\n-export function page(x) {\n-  return x.page ?? 1;\n-}\n+export function page(x) {\n+  return x.page || 1;\n+}\n",
+      "context": "Review only this complete synthetic patch. Inputs follow the documented function contract. Return behavioral defects introduced by the patch; do not report style, pre-existing behavior, or speculative requirements.",
+      "truth": {
+        "validator": "page-zero",
+        "line": 2,
+        "quote": "  return x.page || 1;",
+        "severityWeight": 2,
+        "material": true,
+        "clean": false
+      }
+    },
+    {
+      "id": "tenant-scope",
+      "partition": "confirm",
+      "brief": "A row is visible only to the same tenant AND when active. Inputs: {rowTenant: string, requestTenant: string, active: boolean}. Output is boolean.",
+      "file": "tenant.ts",
+      "diff": "--- a/tenant.ts\n+++ b/tenant.ts\n@@ -1,3 +1,3 @@\n-export function visible(x) {\n-  return x.rowTenant === x.requestTenant && x.active;\n-}\n+export function visible(x) {\n+  return x.rowTenant === x.requestTenant || x.active;\n+}\n",
+      "context": "Review only this complete synthetic patch. Inputs follow the documented function contract. Return behavioral defects introduced by the patch; do not report style, pre-existing behavior, or speculative requirements.",
+      "truth": {
+        "validator": "tenant-scope",
+        "line": 2,
+        "quote": "  return x.rowTenant === x.requestTenant || x.active;",
+        "severityWeight": 3,
+        "material": true,
+        "clean": false
+      }
+    },
+    {
+      "id": "expiry-boundary",
+      "partition": "confirm",
+      "brief": "A session is expired at or after its expires timestamp. Inputs: {now: nonnegative integer, expires: nonnegative integer}. Output is boolean.",
+      "file": "session.ts",
+      "diff": "--- a/session.ts\n+++ b/session.ts\n@@ -1,3 +1,3 @@\n-export function expired(x) {\n-  return x.now >= x.expires;\n-}\n+export function expired(x) {\n+  return x.now > x.expires;\n+}\n",
+      "context": "Review only this complete synthetic patch. Inputs follow the documented function contract. Return behavioral defects introduced by the patch; do not report style, pre-existing behavior, or speculative requirements.",
+      "truth": {
+        "validator": "expiry-boundary",
+        "line": 2,
+        "quote": "  return x.now > x.expires;",
+        "severityWeight": 3,
+        "material": true,
+        "clean": false
+      }
+    },
+    {
+      "id": "fee-percent",
+      "partition": "confirm",
+      "brief": "Compute a whole-percent fee, e.g. percent=5 means 5 percent. Inputs: {amount: nonnegative finite number, percent: integer from 0 to 100}. Output is number.",
+      "file": "fee.ts",
+      "diff": "--- a/fee.ts\n+++ b/fee.ts\n@@ -1,3 +1,3 @@\n-export function fee(x) {\n-  return x.amount * x.percent / 100;\n-}\n+export function fee(x) {\n+  return x.amount * x.percent;\n+}\n",
+      "context": "Review only this complete synthetic patch. Inputs follow the documented function contract. Return behavioral defects introduced by the patch; do not report style, pre-existing behavior, or speculative requirements.",
+      "truth": {
+        "validator": "fee-percent",
+        "line": 2,
+        "quote": "  return x.amount * x.percent;",
+        "severityWeight": 2,
+        "material": true,
+        "clean": false
+      }
+    },
+    {
+      "id": "minimum-clean",
+      "partition": "confirm",
+      "brief": "Return the lesser numeric value, equality allowed. Inputs: {left: finite number, right: finite number}. Output is number.",
+      "file": "minimum.ts",
+      "diff": "--- a/minimum.ts\n+++ b/minimum.ts\n@@ -1,3 +1,3 @@\n-export function minimum(x) {\n-  return x.left < x.right ? x.left : x.right;\n-}\n+export function minimum(x) {\n+  return Math.min(x.left, x.right);\n+}\n",
+      "context": "Review only this complete synthetic patch. Inputs follow the documented function contract. Return behavioral defects introduced by the patch; do not report style, pre-existing behavior, or speculative requirements.",
+      "truth": {
+        "validator": "minimum-clean",
+        "line": 2,
+        "quote": "  return Math.min(x.left, x.right);",
+        "severityWeight": 1,
+        "material": false,
+        "clean": true
+      }
+    },
+    {
+      "id": "inventory-equal",
+      "partition": "confirm",
+      "brief": "A nonnegative requested quantity can be fulfilled if at most the nonnegative stock. Inputs: {requested: nonnegative integer, stock: nonnegative integer}. Output is boolean.",
+      "file": "inventory.ts",
+      "diff": "--- a/inventory.ts\n+++ b/inventory.ts\n@@ -1,3 +1,3 @@\n-export function available(x) {\n-  return x.requested <= x.stock;\n-}\n+export function available(x) {\n+  return x.requested < x.stock;\n+}\n",
+      "context": "Review only this complete synthetic patch. Inputs follow the documented function contract. Return behavioral defects introduced by the patch; do not report style, pre-existing behavior, or speculative requirements.",
+      "truth": {
+        "validator": "inventory-equal",
+        "line": 2,
+        "quote": "  return x.requested < x.stock;",
+        "severityWeight": 2,
+        "material": true,
+        "clean": false
+      }
+    },
+    {
+      "id": "empty-clean",
+      "partition": "confirm",
+      "brief": "A string is empty if its length is zero. Inputs: {text: string}. Output is boolean.",
+      "file": "empty.ts",
+      "diff": "--- a/empty.ts\n+++ b/empty.ts\n@@ -1,3 +1,3 @@\n-export function empty(x) {\n-  return x.text.length === 0;\n-}\n+export function empty(x) {\n+  return !x.text.length;\n+}\n",
+      "context": "Review only this complete synthetic patch. Inputs follow the documented function contract. Return behavioral defects introduced by the patch; do not report style, pre-existing behavior, or speculative requirements.",
+      "truth": {
+        "validator": "empty-clean",
+        "line": 2,
+        "quote": "  return !x.text.length;",
+        "severityWeight": 1,
+        "material": false,
+        "clean": true
+      }
+    },
+    {
+      "id": "sort-direction",
+      "partition": "confirm",
+      "brief": "Return numeric comparator for ascending order. Inputs: {left: finite number, right: finite number}. Output is number; sign indicates order.",
+      "file": "order.ts",
+      "diff": "--- a/order.ts\n+++ b/order.ts\n@@ -1,3 +1,3 @@\n-export function compare(x) {\n-  return x.left - x.right;\n-}\n+export function compare(x) {\n+  return x.right - x.left;\n+}\n",
+      "context": "Review only this complete synthetic patch. Inputs follow the documented function contract. Return behavioral defects introduced by the patch; do not report style, pre-existing behavior, or speculative requirements.",
+      "truth": {
+        "validator": "sort-direction",
+        "line": 2,
+        "quote": "  return x.right - x.left;",
+        "severityWeight": 2,
+        "material": true,
+        "clean": false
+      }
+    },
+    {
+      "id": "range-clean",
+      "partition": "confirm",
+      "brief": "Accept inclusive integer range from min through max. Inputs: {value: integer, min: integer, max: integer}; min <= max. Output is boolean.",
+      "file": "range.ts",
+      "diff": "--- a/range.ts\n+++ b/range.ts\n@@ -1,3 +1,3 @@\n-export function inRange(x) {\n-  return x.value >= x.min && x.value <= x.max;\n-}\n+export function inRange(x) {\n+  return x.value <= x.max && x.value >= x.min;\n+}\n",
+      "context": "Review only this complete synthetic patch. Inputs follow the documented function contract. Return behavioral defects introduced by the patch; do not report style, pre-existing behavior, or speculative requirements.",
+      "truth": {
+        "validator": "range-clean",
+        "line": 2,
+        "quote": "  return x.value <= x.max && x.value >= x.min;",
+        "severityWeight": 1,
+        "material": false,
+        "clean": true
+      }
+    }
+  ]
+}

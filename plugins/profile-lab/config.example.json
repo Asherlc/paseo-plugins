@@ -1,0 +1,61 @@
+{
+  "endpoint": "ws://127.0.0.1:6767/ws",
+  "suites": [
+    {
+      "path": "/absolute/path/to/fixtures/review-v1.json",
+      "sha256": "ba79c2bf8872b13ce23f467c7bbbab361a355731b43610b5889c19c0d4dfa72e"
+    }
+  ],
+  "challengers": {
+    "routine-pr-review": [
+      {
+        "provider": "claude",
+        "modelPrefix": "claude-sonnet-",
+        "modeId": "plan",
+        "permissionBoundary": "review-plan"
+      }
+    ]
+  },
+  "policy": {
+    "version": 1,
+    "mode": "automatic",
+    "paused": false,
+    "periodMs": 86400000,
+    "periodRunLimit": 100,
+    "tickRunLimit": 8,
+    "concurrency": 1,
+    "maxAttempts": 2,
+    "retryDelayMs": 60000,
+    "reserveCostPerRun": 0.5,
+    "periodCostLimit": 10,
+    "roles": [
+      {
+        "id": "routine-pr-review",
+        "profileId": "replace-with-existing-saved-profile-id",
+        "suiteId": "synthetic-pr-review",
+        "allowedProviders": [
+          "opencode",
+          "claude"
+        ],
+        "permissionBoundary": "review-plan",
+        "cadenceMs": 86400000,
+        "timeoutMs": 180000,
+        "screenRepeats": 1,
+        "confirmationRepeats": 2,
+        "minMatched": 16,
+        "minRecall": 0.95,
+        "minSeverityRecall": 0.98,
+        "maxFalsePositives": 0,
+        "minImprovement": 0.1,
+        "maxCostRatio": 1.25,
+        "maxLatencyRatio": 1.5,
+        "requireCost": true,
+        "rollbackFailures": 2,
+        "rollbackRecallDrop": 0.1
+      }
+    ]
+  },
+  "protectedPaths": [
+    "/absolute/path/to/plugins/profile-lab"
+  ]
+}

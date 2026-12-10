@@ -38,6 +38,13 @@ Review Devin recordings and live previews, ask DeepWiki about the workspace’s 
 
 - [Devin documentation](plugins/devin-attachments/README.md)
 
+### Profile Lab
+
+Background evaluation of saved profiles with pinned review fixtures, independent confirmation, automatic promotion and rollback.
+
+- [Setup, policy and operational limits](plugins/profile-lab/README.md)
+- Isolated demonstration: `cd plugins/profile-lab && npm ci --ignore-scripts && npm run dry-run`.
+
 ## Development
 
 Packages are installed and tested independently, each with its own lockfile and checks. Cheapskate releases require changes in its package directory or the repository-level `shared/` directory.

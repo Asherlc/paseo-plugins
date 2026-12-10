@@ -1,0 +1,16 @@
+{
+  "id": "profile-lab",
+  "name": "Profile Lab",
+  "description": "Continuously evaluate challengers and automatically promote eligible saved profiles.",
+  "requirements": {
+    "paseo": ">=0.19.1"
+  },
+  "build": [
+    [
+      "npm",
+      "ci",
+      "--ignore-scripts",
+      "--include=dev"
+    ]
+  ]
+}
