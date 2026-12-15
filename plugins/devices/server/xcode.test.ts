@@ -140,6 +140,28 @@ test("concurrent ensureReady calls share one in-flight xcodebuild check", async 
   assert.equal(probeCalls, 1);
 });
 
+test("Xcode swap mid-probe triggers a fresh check against the replacement bundle", async () => {
+  let fingerprint = "/Applications/Xcode.app/Contents/Developer:1:100:1000";
+  let probeCalls = 0;
+
+  const guard = createXcodeGuard({
+    platform: "darwin",
+    fingerprint: () => fingerprint,
+    run: async () => {
+      probeCalls++;
+      if (probeCalls === 1) {
+        // Bundle swaps before the first check finishes.
+        fingerprint = "/Applications/Xcode.app/Contents/Developer:1:200:2000";
+        return "";
+      }
+      throw exitError(69);
+    },
+  });
+
+  await assert.rejects(guard.ensureReady(), XcodeFirstLaunchError);
+  assert.equal(probeCalls, 2);
+});
+
 test("activeXcodeFingerprint tracks both DEVELOPER_DIR shapes and detects atomic Info.plist swaps", () => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "xcode-fp-"));
   const prev = process.env.DEVELOPER_DIR;

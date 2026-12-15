@@ -156,10 +156,12 @@ const defaultBuild: PreviewBuild = async (catalog, request) => {
 };
 
 const defaultInstall: PreviewInstall = async (plan) => {
+  await xcodeGuard.ensureReady();
   await run("xcrun", ["simctl", "install", plan.udid, plan.appPath]);
 };
 
 const defaultLaunch: PreviewLaunch = async (plan) => {
+  await xcodeGuard.ensureReady();
   // --terminate-running-process restarts the app so a different --paseo-preview id takes effect
   await run("xcrun", [
     "simctl",

@@ -68,19 +68,20 @@ export function createXcodeGuard(deps: XcodeGuardDeps = {}) {
   const getPlatform = () => deps.platform ?? process.platform;
 
   let verified: { fingerprint: string | null; at: number } | null = null;
-  let inFlight: Promise<Readiness> | null = null;
+  let inFlight: { fingerprint: string | null; promise: Promise<Readiness> } | null = null;
 
   async function probeFirstLaunch(): Promise<Readiness> {
     if (getPlatform() !== "darwin") {
       return { ready: false, kind: "unavailable", reason: "iOS simulators need a Mac" };
     }
-    if (!inFlight) {
-      inFlight = (async (): Promise<Readiness> => {
-        const fp = readFingerprint();
+    const startFp = readFingerprint();
+    if (inFlight && inFlight.fingerprint === startFp) return inFlight.promise;
+
+    const current = (async (): Promise<Readiness> => {
+      let fpBefore = startFp;
+      for (let attempt = 0; attempt < 2; attempt++) {
         try {
           await exec("xcodebuild", ["-checkFirstLaunchStatus"], FIRST_LAUNCH_CHECK_TIMEOUT_MS);
-          verified = { fingerprint: fp, at: now() };
-          return { ready: true };
         } catch (error) {
           verified = null;
           if (isFirstLaunchError(error)) {
@@ -88,11 +89,24 @@ export function createXcodeGuard(deps: XcodeGuardDeps = {}) {
           }
           return { ready: false, kind: "unavailable", reason: XCODE_UNAVAILABLE_REASON };
         }
-      })().finally(() => {
-        inFlight = null;
-      });
-    }
-    return inFlight;
+        const fpAfter = readFingerprint();
+        if (fpAfter === fpBefore) {
+          verified = { fingerprint: fpAfter, at: now() };
+          return { ready: true };
+        }
+        // Xcode bundle swapped while the check was running: re-check the replacement bundle.
+        verified = null;
+        fpBefore = fpAfter;
+      }
+      return { ready: false, kind: "first-launch", reason: XCODE_FIRST_LAUNCH_REASON };
+    })();
+
+    const entry = { fingerprint: startFp, promise: current };
+    inFlight = entry;
+    void current.finally(() => {
+      if (inFlight === entry) inFlight = null;
+    });
+    return current;
   }
 
   async function checkAvailability(): Promise<{ available: boolean; reason: string }> {
