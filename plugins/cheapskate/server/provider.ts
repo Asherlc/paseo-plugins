@@ -24,7 +24,7 @@ import { createCheckpoint, type Checkpoint } from "./checkpoint.ts";
 import { closestThinking, isOpenCodeBuildMode, readControls, resolveBackendPermissions, type BackendControls, type Options } from "./controls.ts";
 import type { UsageStore } from "./usage.ts";
 import { prepareHandoff, rememberHandoff } from "./handoff.ts";
-import { canFallback, providerResetAt, startingBackend } from "./routing.ts";
+import { classifyFailure, providerResetAt, startingBackend } from "./routing.ts";
 
 export const ownerEnvKey = "CHEAPSKATE_OWNER_AGENT_ID";
 const baseModel = { id: defaultModel.id, label: defaultModel.name, isDefault: true };
@@ -178,7 +178,9 @@ async function profileConfig(config: ProviderSessionConfig, dependencies: Depend
 }
 
 function toError(error: unknown): ProviderError {
-  return { message: error instanceof Error ? error.message : String(error) };
+  const code = error && typeof error === "object" && "code" in error && typeof error.code === "string"
+    ? error.code : undefined;
+  return { message: error instanceof Error ? error.message : String(error), ...(code && { code }) };
 }
 
 export function createProvider(dependencies: Dependencies): ProviderRegistration {
@@ -790,6 +792,8 @@ class Session {
       }
 
       let failure: ProviderError;
+      let failureSource: "local" | "startup" | "provider" = "local";
+      let toolActivity = false;
       let limitLabel = backend.label;
       let rateLimitEvidence: Awaited<ReturnType<typeof readOpenCodeRateLimit>>;
       try {
@@ -804,6 +808,7 @@ class Session {
           ...env
         } = this.config.env;
         const { paseo: _orchestration, ...mcpServers } = this.config.mcpServers;
+        failureSource = existing ? "local" : "startup";
         const agent = existing ? paseo.agents.ref(worker.id) : await workspace.agents.create({
           agentId: worker.id,
           title: `Cheapskate · ${selection}`,
@@ -820,6 +825,7 @@ class Session {
             toolPolicy: this.config.toolPolicy,
           },
         });
+        failureSource = "local";
         if (agent.id !== worker.id) throw new Error("Paseo did not honor the requested backend agent ID.");
 
         const actualMode = agent.runtimeInfo?.modeId ?? undefined;
@@ -927,6 +933,7 @@ class Session {
           }
         }
         failure = outcome.state === "failed" ? outcome.error : { message: "Backend canceled the turn.", code: "canceled" };
+        toolActivity = outcome.state === "failed" && outcome.toolActivity === true;
         if (outcome.state === "failed" && !signal.aborted
           && (backend.id === "opencode" || backend.family === "opencode")
           && failure.code === undefined && failure.message === "Provider returned error") {
@@ -941,6 +948,7 @@ class Session {
             }
           }
         }
+        failureSource = outcome.state === "failed" ? "provider" : "local";
       } catch (error) {
         failure = toError(error);
       }
@@ -951,27 +959,36 @@ class Session {
         return "canceled";
       }
       const failureDetails = `${failure.message}\n${failure.diagnostic ?? ""}`;
-      const compaction = (backend.id === "opencode" || backend.family === "opencode")
+      const classification = classifyFailure(failure, overload, failureSource !== "local");
+      if (classification === "terminal") {
+        step(turn, backend.label, "failed");
+        throw new Error(`${selection}: ${failure.message}`);
+      }
+      const compaction = failureSource === "provider" && (backend.id === "opencode" || backend.family === "opencode")
         && /^Compaction summary reached the output token limit\.?$/i.test(failure.message.trim());
-      const grammar = /\bfailed\s+to\s+compile\s+structural_tag\s+grammar\b/i.test(failureDetails)
+      const grammar = failureSource === "provider" && /\bfailed\s+to\s+compile\s+structural_tag\s+grammar\b/i.test(failureDetails)
         && /\binitial\s+lexer\s+configuration\s*\(grammar\)\s+(?:(?:is\s+)?too\s+(?:big|large)|exceeds?\s+(?:the\s+)?(?:size\s+)?limit)\b/i.test(failureDetails);
-      if (compaction || grammar) {
-        const reason = compaction ? "compaction" : "tool-grammar";
-        const summary = `${backend.label} ${compaction ? "could not finish compacting its conversation" : "exceeded its tool-call grammar limit"}.`;
-        step(turn, backend.label, reason);
-        change = { reason, from: backend.label };
-        exhaustion = `No compatible backend remains. ${summary}`;
+      const fallbackReason = compaction ? "compaction" : grammar ? "tool-grammar"
+        : classification === "failed" && !toolActivity ? "failed" : undefined;
+      if (fallbackReason) {
+        const summary = fallbackReason === "failed" ? `${backend.label} failed.`
+          : `${backend.label} ${compaction ? "could not finish compacting its conversation" : "exceeded its tool-call grammar limit"}.`;
+        step(turn, backend.label, fallbackReason);
+        change = { reason: fallbackReason === "failed" ? "unavailable" : fallbackReason, from: backend.label };
+        exhaustion = fallbackReason === "failed"
+          ? `No compatible backend remains after ${backend.label} failed.`
+          : `No compatible backend remains. ${summary}`;
         if (index + 1 < chain.length) {
           this.record({
             type: "notification", id: `fallback:${turn.id}:${attemptId}`, level: "warning",
-            message: `${summary} Looking for the next compatible backend.`,
+            message: `${summary} ${fallbackReason === "failed" ? "Trying" : "Looking for"} the next compatible backend.`,
           });
         }
         continue;
       }
-      if (!canFallback(failure, overload)) {
+      if (classification === "failed" && toolActivity) {
         step(turn, backend.label, "failed");
-        throw new Error(`${selection}: ${failure.message}`);
+        throw new Error(`${backend.label} failed after tool activity. Check prior work before continuing.`);
       }
       const resetAt = !rateLimitEvidence || rateLimitEvidence.model === backend.modelId
         ? providerResetAt(failure, Date.now()) : undefined;

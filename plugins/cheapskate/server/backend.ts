@@ -42,7 +42,7 @@ export function parseMessage(content: ProviderContent[]): Message {
 type BackendOutcome =
   | { state: "completed"; usage?: ProviderUsage }
   | { state: "canceled" }
-  | { state: "failed"; error: ProviderError };
+  | { state: "failed"; error: ProviderError; toolActivity?: boolean };
 
 const cursorPlanNotice = "Upgrade your plan to continue";
 
@@ -64,6 +64,7 @@ export async function runBackend({
   const pending = new Set<string>();
   let activeTurnId: string | undefined;
   let started = false;
+  let toolActivity = false;
   let accepting = false;
   let disconnected = false;
   let textItem: { type: "assistant_message" | "reasoning"; key?: string; id: string; text: string } | undefined;
@@ -87,7 +88,7 @@ export async function runBackend({
 
   function disconnect(message: string) {
     disconnected = true;
-    completion.resolve({ state: "failed", error: { message, code: "cheapskate_backend_disconnect" } });
+    completion.resolve({ state: "failed", error: { message, code: "cheapskate_backend_disconnect" }, toolActivity });
   }
 
   const unsubscribe = agent.timeline.subscribe(({ event }) => {
@@ -122,7 +123,7 @@ export async function runBackend({
         completion.resolve({ state: "canceled" });
         break;
       case "turn_failed":
-        completion.resolve({ state: "failed", error: { message: event.error, code: event.code, diagnostic: event.diagnostic } });
+        completion.resolve({ state: "failed", error: { message: event.error, code: event.code, diagnostic: event.diagnostic }, toolActivity });
         break;
       case "permission_requested": {
         flushCursorPlanNotice();
@@ -147,6 +148,7 @@ export async function runBackend({
         break;
       case "timeline": {
         const item = event.item;
+        if (item.type === "tool_call") toolActivity = true;
         // The wrapper already emitted the user's message. Backend errors are handled by routing.
         if (item.type === "user_message" || item.type === "error" || item.type === "plugin") break;
         if (item.type === "assistant_message" || item.type === "reasoning") {
@@ -183,7 +185,29 @@ export async function runBackend({
     if (signal.aborted) return { state: "canceled" };
     if (disconnected) return await completion.promise;
     accepting = true;
-    await agent.send(message.text, { images: message.images, attachments: message.attachments });
+    try {
+      await agent.send(message.text, { images: message.images, attachments: message.attachments });
+    } catch (error) {
+      const code = error && typeof error === "object" && "code" in error && typeof error.code === "string"
+        ? error.code : undefined;
+      const normalizedCode = code?.toLowerCase().replaceAll("-", "_");
+      const uncertainTimeout = normalizedCode === "daemon_request_timeout";
+      const structuredTerminal = normalizedCode && [
+        "canceled", "invalid_request", "invalid_argument", "request_invalid", "bad_request",
+      ].includes(normalizedCode);
+      if (disconnected && !structuredTerminal) return await completion.promise;
+      return {
+        state: "failed",
+        error: {
+          message: uncertainTimeout
+            ? "The backend request timed out before delivery could be confirmed. Check prior work before retrying."
+            : error instanceof Error ? error.message : "The backend rejected the message.",
+          code: structuredTerminal ? code : uncertainTimeout || started || disconnected
+            ? "cheapskate_backend_disconnect" : code ?? "cheapskate_backend_send",
+        },
+        toolActivity,
+      };
+    }
     return await completion.promise;
   } finally {
     signal.removeEventListener("abort", cancel);
