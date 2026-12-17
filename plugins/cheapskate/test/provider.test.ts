@@ -471,7 +471,7 @@ test("a turn recovers from a timed-out workspace OpenCode catalog", async (t) =>
   }
 });
 
-test("provider failures advance the chain only with eligible evidence", async (t) => {
+test("provider failures advance the chain and preserve failure safeguards", async (t) => {
   const home = await mkdtemp(join(tmpdir(), "cheapskate-tool-grammar-"));
   const previousHome = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
@@ -481,10 +481,23 @@ test("provider failures advance the chain only with eligible evidence", async (t
     await rm(home, { recursive: true, force: true });
   });
 
-  for (const scenario of ["grammar fallback", "grammar exhaustion", "compaction fallback", "masked rate limit", "same-model rate limit", "stale rate limit"]) {
+  for (const scenario of [
+    "grammar fallback", "grammar exhaustion", "compaction fallback", "masked rate limit",
+    "same-model rate limit", "stale rate limit", "provider 403", "ordinary failure",
+    "ordinary exhaustion", "startup failure", "send rejection", "send rejection after start",
+    "disconnect then send rejection", "wrong backend ID", "wrong backend mode",
+  ]) {
+    const staleRate = scenario === "stale rate limit";
     const masked = scenario.endsWith("rate limit");
     const sameModel = scenario === "same-model rate limit";
-    const hasFallback = scenario !== "grammar exhaustion" && scenario !== "stale rate limit";
+    const startupFailure = scenario === "startup failure";
+    const sendRejectionAfterStart = scenario === "send rejection after start";
+    const wrongBackend = scenario === "wrong backend ID" || scenario === "wrong backend mode";
+    const ordinary = scenario === "ordinary failure" || scenario === "ordinary exhaustion" || startupFailure || scenario === "send rejection";
+    const provider403 = scenario === "provider 403";
+    const hasFallback = !scenario.endsWith("exhaustion");
+    const willFallback = hasFallback && !wrongBackend && !sendRejectionAfterStart
+      && scenario !== "disconnect then send rejection";
     const compaction = scenario === "compaction fallback";
     const reason = compaction ? "compaction" : "tool-grammar";
     const description = compaction ? "could not finish compacting its conversation" : "exceeded its tool-call grammar limit";
@@ -501,8 +514,21 @@ test("provider failures advance the chain only with eligible evidence", async (t
           : { error: `${headline}\n${dump}`, diagnostic: "initial lexer configuration (grammar)\nis too large" } },
         { provider: "alt", id: "alt/free", label: "Another Free Model" },
       ];
-      const chain = (hasFallback ? models : models.slice(0, 2)).map(({ provider, id }) => `${provider}/${id}`);
-      const route = masked ? [chain[0]!, "alt/alt/free"] : chain;
+      const chain = models.map(({ provider, id }) => `${provider}/${id}`);
+      const route = masked || provider403 || ordinary
+        ? [chain[0]!, "alt/alt/free"]
+        : hasFallback ? chain : chain.slice(0, 2);
+      const syntheticFailures = new Map<string, { error: string; diagnostic?: string }>();
+      if (masked) syntheticFailures.set(chain[0]!, { error: "Provider returned error", diagnostic: "Retry-After: 3600" });
+      else if (provider403) syntheticFailures.set(chain[0]!, {
+        error: "HTTP 403 synthetic restriction", diagnostic: "private synthetic diagnostic",
+      });
+      else if (ordinary) syntheticFailures.set(chain[0]!, {
+        error: "Synthetic provider turn failed", diagnostic: "private synthetic diagnostic",
+      });
+      if (scenario === "ordinary exhaustion") syntheticFailures.set("alt/alt/free", {
+        error: "Synthetic fallback provider turn failed",
+      });
       const ownerId = `owner-${hasFallback}`;
       const attempts: string[] = [];
       const receipts: Receipt[] = [];
@@ -529,7 +555,7 @@ test("provider failures advance the chain only with eligible evidence", async (t
         ].join("\n"), { mode: 0o700 });
       }
       type BackendEvent = { event: {
-        type: "turn_started" | "turn_completed" | "turn_failed"; turnId: string;
+        type: "turn_started" | "turn_completed" | "turn_failed" | "subscription_restored"; turnId?: string;
         error?: string; diagnostic?: string;
         usage?: { inputTokens: number; cachedInputTokens: number; outputTokens: number };
       } };
@@ -550,13 +576,15 @@ test("provider failures advance the chain only with eligible evidence", async (t
           agents: { create: async ({ agentId, config }: { agentId: string; config: { provider: string } }) => {
             const { provider } = config;
             attempts.push(provider);
-            const failure = masked && provider === chain[0]
-              ? { error: "Provider returned error", diagnostic: "Retry-After: 3600" }
-              : models.find((entry) => `${entry.provider}/${entry.id}` === provider)?.failure;
+            if (startupFailure && provider === chain[0]) throw new Error("Synthetic provider startup failure");
+            const failure = syntheticFailures.get(provider)
+              ?? models.find((entry) => `${entry.provider}/${entry.id}` === provider)?.failure;
             let listener: (value: BackendEvent) => void;
             return {
-              id: agentId,
-              runtimeInfo: {} as { sessionId?: string },
+              id: scenario === "wrong backend ID" && provider === chain[0] ? "unexpected-agent" : agentId,
+              runtimeInfo: {
+                ...(scenario === "wrong backend mode" && provider === chain[0] ? { modeId: "plan" } : {}),
+              } as { sessionId?: string; modeId?: string },
               async refresh() {
                 this.runtimeInfo.sessionId = sessionId;
                 return { agent: this, project: null };
@@ -566,9 +594,19 @@ test("provider failures advance the chain only with eligible evidence", async (t
                 return Object.assign(() => {}, { ready: Promise.resolve() });
               } },
               send: async () => {
+                if (scenario === "send rejection" && provider === chain[0]) {
+                  throw new Error("Synthetic provider send rejection");
+                }
+                if (scenario === "disconnect then send rejection" && provider === chain[0]) {
+                  listener({ event: { type: "subscription_restored" } });
+                  throw new Error("Synthetic send rejection after timeline disconnect");
+                }
                 listener({ event: { type: "turn_started", turnId: agentId } });
+                if (sendRejectionAfterStart && provider === chain[0]) {
+                  throw new Error("Synthetic provider send rejection after start");
+                }
                 if (masked && provider === chain[0]) {
-                  const completed = hasFallback ? Date.now() : 1;
+                  const completed = staleRate ? 1 : Date.now();
                   await fs.writeFile(join(cliDir!, "export.json"), JSON.stringify({
                     info: { id: sessionId },
                     messages: [
@@ -626,25 +664,51 @@ test("provider failures advance the chain only with eligible evidence", async (t
         });
 
         const outcome = await finished.promise;
-        assert.equal(outcome.state, hasFallback ? "completed" : "failed");
-        if (masked) {
-          assert.deepEqual(attempts, hasFallback ? route : route.slice(0, 1));
-          assert.deepEqual(receipts[0]?.steps.map(({ result }) => result), hasFallback ? ["limit", "answered"] : ["failed"]);
+        assert.equal(outcome.state, willFallback ? "completed" : "failed");
+        if (staleRate || provider403 || ordinary) {
+          assert.deepEqual(attempts, route);
+          assert.deepEqual(receipts[0]?.steps.map(({ result }) => result), hasFallback ? ["failed", "answered"] : ["failed", "failed"]);
+          assert.equal(receipts[0]?.steps[0]?.resetAt, undefined);
+          assert.equal(JSON.stringify(receipts).includes("Retry-After"), false);
+          assert.equal(JSON.stringify(events).includes("private synthetic diagnostic"), false);
+          assert.equal(JSON.stringify(events).includes("synthetic restriction"), false);
+          if (staleRate) assert.equal(JSON.stringify(events).includes("hit a provider limit"), false);
           if (hasFallback) {
-            const label = sameModel ? "opencode · Hy4 Flash Free" : "openrouter/openrouter/free";
-            assert.equal(receipts[0]?.steps[0]?.label, label);
-            const resetAt = receipts[0]?.steps[0]?.resetAt;
-            if (sameModel) assert.ok(resetAt && resetAt > Date.now());
-            else assert.equal(resetAt, undefined);
-            assert.ok(events.some((event) => event.type === "timeline.item" && event.item.type === "notification"
-              && event.item.message.includes(label + " hit a provider limit")));
-          } else {
-            assert.match(outcome.error?.message ?? "", /Provider returned error/);
-          }
+            assert.deepEqual(changes.at(-1), {
+              "cheapskate.activeRoute": {
+                selection: "alt/alt/free", label: "alt · Another Free Model",
+                change: { reason: "failed", from: "opencode · Hy4 Flash Free" },
+              },
+            });
+            assert.equal(outcome.error, undefined);
+            assert.deepEqual(usageStore.summary().rows, [{
+              providerId: "alt", modelId: "alt/free", inputTokens: 12,
+              cachedInputTokens: 4, outputTokens: 7, completedTurns: 1, incompleteTurns: 0,
+            }], "only the answering backend records usage");
+          } else assert.deepEqual(usageStore.summary().rows, []);
+          return;
+        }
+        if (wrongBackend || sendRejectionAfterStart || scenario === "disconnect then send rejection") {
+          assert.deepEqual(attempts, [chain[0]]);
+          assert.deepEqual(receipts[0]?.steps.map(({ result }) => result), ["failed"]);
+          assert.match(outcome.error?.message ?? "", /Paseo did not honor|instead of build|send rejection after start|lost the backend timeline/);
+          assert.deepEqual(usageStore.summary().rows, []);
+          return;
+        }
+        if (masked) {
+          assert.deepEqual(attempts, route);
+          assert.deepEqual(receipts[0]?.steps.map(({ result }) => result), ["limit", "answered"]);
+          const label = sameModel ? "opencode · Hy4 Flash Free" : "openrouter/openrouter/free";
+          assert.equal(receipts[0]?.steps[0]?.label, label);
+          const resetAt = receipts[0]?.steps[0]?.resetAt;
+          if (sameModel) assert.ok(resetAt && resetAt > Date.now());
+          else assert.equal(resetAt, undefined);
+          assert.ok(events.some((event) => event.type === "timeline.item" && event.item.type === "notification"
+            && event.item.message.includes(label + " hit a provider limit")));
           assert.equal(JSON.stringify(events).includes("device-picker_list_devices"), false);
           return;
         }
-        assert.deepEqual(attempts, chain);
+        assert.deepEqual(attempts, route);
         assert.equal(JSON.stringify(events).includes("device-picker_list_devices"), false, "tool grammar leaked into provider events");
         assert.deepEqual(receipts[0]?.steps.map(({ result }) => result),
           hasFallback ? ["limit", reason, "answered"] : ["limit", reason]);

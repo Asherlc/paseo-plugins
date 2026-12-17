@@ -183,7 +183,24 @@ export async function runBackend({
     if (signal.aborted) return { state: "canceled" };
     if (disconnected) return await completion.promise;
     accepting = true;
-    await agent.send(message.text, { images: message.images, attachments: message.attachments });
+    try {
+      await agent.send(message.text, { images: message.images, attachments: message.attachments });
+    } catch (error) {
+      const code = error && typeof error === "object" && "code" in error && typeof error.code === "string"
+        ? error.code : undefined;
+      const normalizedCode = code?.toLowerCase().replaceAll("-", "_");
+      const structuredTerminal = normalizedCode && [
+        "canceled", "invalid_request", "invalid_argument", "request_invalid", "bad_request",
+      ].includes(normalizedCode);
+      if (disconnected && !structuredTerminal) return await completion.promise;
+      return {
+        state: "failed",
+        error: {
+          message: error instanceof Error ? error.message : "The backend rejected the message.",
+          code: structuredTerminal ? code : started || disconnected ? "cheapskate_backend_disconnect" : code ?? "cheapskate_backend_send",
+        },
+      };
+    }
     return await completion.promise;
   } finally {
     signal.removeEventListener("abort", cancel);

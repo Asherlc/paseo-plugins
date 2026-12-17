@@ -1,20 +1,28 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { prepareHandoff, rememberHandoff } from "../server/handoff.ts";
-import { canFallback, providerResetAt, startingBackend } from "../server/routing.ts";
+import { classifyFailure, providerResetAt, startingBackend } from "../server/routing.ts";
 import { billingDecision, findPreset, preferences, primarySelection } from "../shared/settings.ts";
 
 test("quota and rate limits advance the chain", () => {
-  assert.equal(canFallback({ message: "Provider error", code: "usage_limit_reached" }, false), true);
-  assert.equal(canFallback({ message: "HTTP 429 Too Many Requests" }, false), true);
-  assert.equal(canFallback({ message: "You’ve hit your limit · resets 3pm" }, false), true);
+  assert.equal(classifyFailure({ message: "Provider error", code: "usage_limit_reached" }, false, true), "limit");
+  assert.equal(classifyFailure({ message: "HTTP 429 Too Many Requests" }, false, true), "limit");
+  assert.equal(classifyFailure({ message: "You’ve hit your limit · resets 3pm" }, false, true), "limit");
 });
 
-test("overload requires opt-in and ordinary errors stop the turn", () => {
-  assert.equal(canFallback({ message: "Provider overloaded", code: "overloaded_error" }, false), false);
-  assert.equal(canFallback({ message: "Provider overloaded", code: "overloaded_error" }, true), true);
-  assert.equal(canFallback({ message: "Invalid model configuration", code: "invalid_request" }, true), false);
-  assert.equal(canFallback({ message: "Canceled by user", code: "canceled" }, true), false);
+test("provider failures advance by default while overload remains opt-in", () => {
+  assert.equal(classifyFailure({ message: "Provider returned error", code: "provider_error" }, false, true), "failed");
+  assert.equal(classifyFailure({ message: "HTTP 403 synthetic harness restriction", code: "provider_error" }, false, true), "failed");
+  assert.equal(classifyFailure({ message: "Provider overloaded", code: "overloaded_error" }, false, true), "terminal");
+  assert.equal(classifyFailure({ message: "Provider overloaded", code: "overloaded_error" }, true, true), "failed");
+  assert.equal(classifyFailure({ message: "Provider overloaded" }, false, true), "terminal");
+  assert.equal(classifyFailure({ message: "Provider overloaded" }, true, true), "failed");
+  assert.equal(classifyFailure({ message: "Invalid model configuration", code: "invalid_request" }, true, true), "terminal");
+  assert.equal(classifyFailure({ message: "Canceled by user", code: "canceled" }, true, true), "terminal");
+  assert.equal(classifyFailure({ message: "Permission mode mismatch", code: "permission_mismatch" }, true, true), "terminal");
+  assert.equal(classifyFailure({ message: "Timeline unavailable", code: "cheapskate_backend_disconnect" }, true, true), "terminal");
+  assert.equal(classifyFailure({ message: "Local handoff failed" }, false, false), "terminal");
+  assert.equal(classifyFailure({ message: "Local handoff failed: rate limit exceeded" }, false, false), "terminal");
 });
 
 test("legacy chains keep their routing settings, and named models use stable IDs", () => {

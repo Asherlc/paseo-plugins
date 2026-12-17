@@ -30,7 +30,7 @@ Use **Add chain** to give another route its own name, backends, and routing poli
 
 Cheapskate shows the primary backend's thinking levels, permission modes, and provider controls in a draft. A running chat shows the controls of its active backend. You can change the permission mode while a backend is responding. Cheapskate keeps the turn running and asks the backend to switch modes through the host's Paseo CLI. The provider determines when the change takes effect. For Codex, it applies on the next turn. Other controls can be changed between turns. If a setting requires a new backing session, Cheapskate passes it the recent context and continues in the same chat.
 
-Select the backend name next to the composer to see the reason for the latest switch. **Try primary again** queues the first choice for the next message. Cheapskate checks permission compatibility and runs the ordinary fallback chain if that backend still hits a limit.
+Select the backend name next to the composer to see the reason for the latest switch. **Try primary again** queues the first choice for the next message. Cheapskate checks permission compatibility and runs the ordinary fallback chain if that backend fails.
 
 On failover, Cheapskate uses the nearest available thinking level and a known equivalent or stricter permission mode. It skips a backend whose policy cannot preserve the selected restrictions. The timeline shows the backend and settings selected for the attempt. After a plugin reload, opening a Cheapskate draft populates the catalog used by CLI commands that specify a mode.
 
@@ -38,7 +38,7 @@ When creating an agent, you can request a native permission mode from any eligib
 
 ## What happens when a model fails
 
-Cheapskate switches on quota and rate-limit failures, oversized tool-call grammars, and OpenCode’s compaction summary output limit. You can opt in to switching on provider overload. Ordinary errors stop the turn and surface in the chat. Each backend is tried once in a turn. A successful backend handles subsequent turns until it fails or is removed from the chain. Settings changes take effect on the next turn.
+Cheapskate switches to the next compatible backend after a provider reports a failed turn, rejects a message before the turn starts, or cannot start its backend. It also switches on quota and rate-limit failures, oversized tool-call grammars, and OpenCode’s compaction summary output limit. You can opt in to switching on provider overload. Invalid requests, permission or identity mismatches, lost timelines, and local setup or handoff errors stop the turn. Each backend is tried once in a turn. A successful backend handles subsequent turns until it fails or is removed from the chain. Settings changes take effect on the next turn.
 
 If a failure includes an explicit retry delay or time with a timezone, Cheapskate records it for that backend in the chat and shows it in the routing details. It skips that backend until the reported time. Turn on **Return after quota reset** to try an earlier eligible backend on the first new message after its known reset. Cheapskate makes no background probes. A manual retry also honors a reported wait.
 
