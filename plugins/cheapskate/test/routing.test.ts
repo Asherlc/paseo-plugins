@@ -25,6 +25,17 @@ test("provider failures advance by default while overload remains opt-in", () =>
   assert.equal(classifyFailure({ message: "Local handoff failed: rate limit exceeded" }, false, false), "terminal");
 });
 
+test("invalid requests stay terminal without an error code", () => {
+  assert.equal(classifyFailure({ message: "invalid request: messages.0 is malformed" }, false, true), "terminal");
+  assert.equal(classifyFailure({ message: "invalid_request_error: unsupported attachment type" }, false, true), "terminal");
+});
+
+test("diagnostic-only overload needs opt-in", () => {
+  const failure = { message: "Provider returned error", diagnostic: "Upstream reported an error: provider overloaded; try later." };
+  assert.equal(classifyFailure(failure, false, true), "terminal");
+  assert.equal(classifyFailure(failure, true, true), "failed");
+});
+
 test("legacy chains keep their routing settings, and named models use stable IDs", () => {
   const settings = preferences.schema.parse({ chain: "codex/example", overload: true });
   assert.equal(findPreset(settings)?.billing, "allow");

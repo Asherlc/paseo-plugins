@@ -484,20 +484,25 @@ test("provider failures advance the chain and preserve failure safeguards", asyn
   for (const scenario of [
     "grammar fallback", "grammar exhaustion", "compaction fallback", "masked rate limit",
     "same-model rate limit", "stale rate limit", "provider 403", "ordinary failure",
-    "ordinary exhaustion", "startup failure", "send rejection", "send rejection after start",
+    "ordinary exhaustion", "startup failure", "registered startup failure", "send rejection",
+    "timeout send rejection", "send rejection after start", "tool progress failure",
     "disconnect then send rejection", "wrong backend ID", "wrong backend mode",
   ]) {
     const staleRate = scenario === "stale rate limit";
     const masked = scenario.endsWith("rate limit");
     const sameModel = scenario === "same-model rate limit";
-    const startupFailure = scenario === "startup failure";
+    const startupFailure = scenario === "startup failure" || scenario === "registered startup failure";
+    const registeredStartupFailure = scenario === "registered startup failure";
     const sendRejectionAfterStart = scenario === "send rejection after start";
+    const toolProgressFailure = scenario === "tool progress failure";
+    const timeoutSendRejection = scenario === "timeout send rejection";
     const wrongBackend = scenario === "wrong backend ID" || scenario === "wrong backend mode";
-    const ordinary = scenario === "ordinary failure" || scenario === "ordinary exhaustion" || startupFailure || scenario === "send rejection";
+    const ordinary = scenario === "ordinary failure" || scenario === "ordinary exhaustion" || startupFailure
+      || scenario === "send rejection" || toolProgressFailure;
     const provider403 = scenario === "provider 403";
     const hasFallback = !scenario.endsWith("exhaustion");
     const willFallback = hasFallback && !wrongBackend && !sendRejectionAfterStart
-      && scenario !== "disconnect then send rejection";
+      && scenario !== "disconnect then send rejection" && !timeoutSendRejection && !toolProgressFailure;
     const compaction = scenario === "compaction fallback";
     const reason = compaction ? "compaction" : "tool-grammar";
     const description = compaction ? "could not finish compacting its conversation" : "exceeded its tool-call grammar limit";
@@ -533,6 +538,12 @@ test("provider failures advance the chain and preserve failure safeguards", asyn
       const attempts: string[] = [];
       const receipts: Receipt[] = [];
       const changes: unknown[] = [];
+      type RegisteredWorker = {
+        id: string; archivedAt?: string; refresh(): Promise<unknown>; archive(): Promise<void>;
+      };
+      const registeredWorkers = new Map<string, RegisteredWorker>();
+      const createdAgentIds: string[] = [];
+      const archivedWorkerIds: string[] = [];
       const owner = {
         agent: { workspaceId: "workspace", metadata: {} },
         refresh: async () => owner,
@@ -555,12 +566,16 @@ test("provider failures advance the chain and preserve failure safeguards", asyn
         ].join("\n"), { mode: 0o700 });
       }
       type BackendEvent = { event: {
-        type: "turn_started" | "turn_completed" | "turn_failed" | "subscription_restored"; turnId?: string;
+        type: "turn_started" | "turn_completed" | "turn_failed" | "subscription_restored" | "timeline"; turnId?: string;
         error?: string; diagnostic?: string;
         usage?: { inputTokens: number; cachedInputTokens: number; outputTokens: number };
+        item?: {
+          type: "tool_call"; callId: string; name: string; status: "completed";
+          error: null; detail: { type: "plain_text"; text: string };
+        };
       } };
       const paseo = {
-        agents: { ref: (id: string) => id === ownerId ? owner : { refresh: async () => null } },
+        agents: { ref: (id: string) => id === ownerId ? owner : registeredWorkers.get(id) ?? { refresh: async () => null } },
         config: { get: async () => ({ config: { providers: {
           openrouter: { extends: "opencode" }, alt: { extends: "opencode" },
         } } }) },
@@ -576,7 +591,22 @@ test("provider failures advance the chain and preserve failure safeguards", asyn
           agents: { create: async ({ agentId, config }: { agentId: string; config: { provider: string } }) => {
             const { provider } = config;
             attempts.push(provider);
-            if (startupFailure && provider === chain[0]) throw new Error("Synthetic provider startup failure");
+            createdAgentIds.push(agentId);
+            if (startupFailure && provider === chain[0]) {
+              if (registeredStartupFailure) {
+                const handle: RegisteredWorker = {
+                  id: agentId,
+                  archivedAt: undefined as string | undefined,
+                  refresh: async () => handle,
+                  archive: async () => { archivedWorkerIds.push(agentId); },
+                };
+                registeredWorkers.set(agentId, handle);
+              }
+              throw new Error("Synthetic provider startup failure");
+            }
+            if (registeredStartupFailure && provider === "alt/alt/free") {
+              assert.deepEqual(archivedWorkerIds, [createdAgentIds[0]], "archive the failed registered worker before fallback startup");
+            }
             const failure = syntheticFailures.get(provider)
               ?? models.find((entry) => `${entry.provider}/${entry.id}` === provider)?.failure;
             let listener: (value: BackendEvent) => void;
@@ -597,6 +627,11 @@ test("provider failures advance the chain and preserve failure safeguards", asyn
                 if (scenario === "send rejection" && provider === chain[0]) {
                   throw new Error("Synthetic provider send rejection");
                 }
+                if (timeoutSendRejection && provider === chain[0]) {
+                  const timeout = new Error("Synthetic daemon request timed out") as Error & { code: string };
+                  timeout.code = "DAEMON_REQUEST_TIMEOUT";
+                  throw timeout;
+                }
                 if (scenario === "disconnect then send rejection" && provider === chain[0]) {
                   listener({ event: { type: "subscription_restored" } });
                   throw new Error("Synthetic send rejection after timeline disconnect");
@@ -604,6 +639,16 @@ test("provider failures advance the chain and preserve failure safeguards", asyn
                 listener({ event: { type: "turn_started", turnId: agentId } });
                 if (sendRejectionAfterStart && provider === chain[0]) {
                   throw new Error("Synthetic provider send rejection after start");
+                }
+                if (toolProgressFailure && provider === chain[0]) {
+                  listener({ event: { type: "timeline", turnId: agentId,
+                    item: {
+                      type: "tool_call", callId: "synthetic-call", name: "read_fixture",
+                      status: "completed", error: null, detail: { type: "plain_text", text: "Fixture operation" },
+                    } } });
+                  listener({ event: { type: "turn_failed", turnId: agentId,
+                    error: "Synthetic provider failed after tool activity" } });
+                  return;
                 }
                 if (masked && provider === chain[0]) {
                   const completed = staleRate ? 1 : Date.now();
@@ -665,6 +710,14 @@ test("provider failures advance the chain and preserve failure safeguards", asyn
 
         const outcome = await finished.promise;
         assert.equal(outcome.state, willFallback ? "completed" : "failed");
+        if (toolProgressFailure) {
+          assert.deepEqual(attempts, [chain[0]]);
+          assert.deepEqual(receipts[0]?.steps.map(({ result }) => result), ["failed"]);
+          assert.match(outcome.error?.message ?? "", /check.*prior work/i);
+          assert.ok(events.some((event) => event.type === "timeline.item" && event.item.type === "tool_call"));
+          assert.deepEqual(usageStore.summary().rows, []);
+          return;
+        }
         if (staleRate || provider403 || ordinary) {
           assert.deepEqual(attempts, route);
           assert.deepEqual(receipts[0]?.steps.map(({ result }) => result), hasFallback ? ["failed", "answered"] : ["failed", "failed"]);
@@ -677,7 +730,7 @@ test("provider failures advance the chain and preserve failure safeguards", asyn
             assert.deepEqual(changes.at(-1), {
               "cheapskate.activeRoute": {
                 selection: "alt/alt/free", label: "alt · Another Free Model",
-                change: { reason: "failed", from: "opencode · Hy4 Flash Free" },
+                change: { reason: "unavailable", from: "opencode · Hy4 Flash Free" },
               },
             });
             assert.equal(outcome.error, undefined);
@@ -685,13 +738,15 @@ test("provider failures advance the chain and preserve failure safeguards", asyn
               providerId: "alt", modelId: "alt/free", inputTokens: 12,
               cachedInputTokens: 4, outputTokens: 7, completedTurns: 1, incompleteTurns: 0,
             }], "only the answering backend records usage");
+            if (registeredStartupFailure) assert.deepEqual(archivedWorkerIds, [createdAgentIds[0]]);
+            if (scenario === "startup failure") assert.deepEqual(archivedWorkerIds, []);
           } else assert.deepEqual(usageStore.summary().rows, []);
           return;
         }
-        if (wrongBackend || sendRejectionAfterStart || scenario === "disconnect then send rejection") {
+        if (wrongBackend || sendRejectionAfterStart || scenario === "disconnect then send rejection" || timeoutSendRejection) {
           assert.deepEqual(attempts, [chain[0]]);
           assert.deepEqual(receipts[0]?.steps.map(({ result }) => result), ["failed"]);
-          assert.match(outcome.error?.message ?? "", /Paseo did not honor|instead of build|send rejection after start|lost the backend timeline/);
+          assert.match(outcome.error?.message ?? "", /Paseo did not honor|instead of build|send rejection after start|lost the backend timeline|timed out before delivery could be confirmed/i);
           assert.deepEqual(usageStore.summary().rows, []);
           return;
         }

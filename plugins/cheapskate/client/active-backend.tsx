@@ -7,10 +7,9 @@ import { findPreset, parseChain, preferences, primarySelection, providerId } fro
 
 const describeChange: Record<RouteChange["reason"], (from: string) => string> = {
   limit: (from) => `${from} hit a provider limit.`,
-  failed: (from) => `${from} failed.`,
   "tool-grammar": (from) => `${from} exceeded its tool-call grammar limit.`,
   compaction: (from) => `${from} reached the output limit while summarizing its conversation.`,
-  unavailable: (from) => `Paseo could not read the controls for ${from}.`,
+  unavailable: (from) => `Paseo could not use ${from}.`,
   permissions: (from) => `${from} could not preserve the selected permissions.`,
   requested: (from) => `You asked to try the first choice again after using ${from}.`,
   removed: (from) => `${from} was removed from the chain.`,

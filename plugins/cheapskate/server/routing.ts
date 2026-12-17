@@ -28,7 +28,7 @@ export function providerResetAt(error: { message: string; diagnostic?: string },
 export type FailureClass = "limit" | "failed" | "terminal";
 
 export function classifyFailure(
-  error: { message: string; code?: string }, overload: boolean, eligible: boolean,
+  error: { message: string; code?: string; diagnostic?: string }, overload: boolean, eligible: boolean,
 ): FailureClass {
   const code = error.code?.toLowerCase().replaceAll("-", "_");
   if (code === "canceled" || code === "cheapskate_backend_disconnect"
@@ -43,11 +43,13 @@ export function classifyFailure(
     return "limit";
   }
   const message = error.message.trim();
+  if (/^invalid[ _-]request(?:_error)?\b/i.test(message)) return "terminal";
   const rateLimit = /^rate[ _-]limit[.!]?$/i.test(message)
     || /\b(?:rate[ _-]limit(?:ed| exceeded| reached| hit)|too many requests)\b/i.test(message);
   const quota = /\b(?:insufficient[_ ]quota|(?:usage limit|quota) (?:exceeded|exhausted|reached))\b/i.test(message)
     || /\b(?:(?:exceeded|exhausted|reached) (?:your |the )?(?:usage limit|quota)|hit your (?:usage )?limit)\b/i.test(message);
   if (rateLimit || quota) return "limit";
-  if (/\b(?:overloaded(?:_error)?|provider overload)\b/i.test(message)) return overload ? "failed" : "terminal";
+  const details = `${message}\n${error.diagnostic ?? ""}`;
+  if (/\b(?:overloaded(?:_error)?|provider overload)\b/i.test(details)) return overload ? "failed" : "terminal";
   return "failed";
 }

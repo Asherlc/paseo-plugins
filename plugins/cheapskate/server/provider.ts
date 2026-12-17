@@ -793,6 +793,7 @@ class Session {
 
       let failure: ProviderError;
       let failureSource: "local" | "startup" | "provider" = "local";
+      let toolActivity = false;
       let limitLabel = backend.label;
       let rateLimitEvidence: Awaited<ReturnType<typeof readOpenCodeRateLimit>>;
       try {
@@ -932,6 +933,7 @@ class Session {
           }
         }
         failure = outcome.state === "failed" ? outcome.error : { message: "Backend canceled the turn.", code: "canceled" };
+        toolActivity = outcome.state === "failed" && outcome.toolActivity === true;
         if (outcome.state === "failed" && !signal.aborted
           && (backend.id === "opencode" || backend.family === "opencode")
           && failure.code === undefined && failure.message === "Provider returned error") {
@@ -951,11 +953,7 @@ class Session {
         failure = toError(error);
       }
 
-      if (failureSource === "startup") {
-        worker.inFlight = false;
-        this.state.worker = existing;
-        await this.save();
-      } else await this.archiveWorker(paseo);
+      await this.archiveWorker(paseo);
       if (signal.aborted || failure.code === "canceled") {
         step(turn, backend.label, "canceled");
         return "canceled";
@@ -971,12 +969,12 @@ class Session {
       const grammar = failureSource === "provider" && /\bfailed\s+to\s+compile\s+structural_tag\s+grammar\b/i.test(failureDetails)
         && /\binitial\s+lexer\s+configuration\s*\(grammar\)\s+(?:(?:is\s+)?too\s+(?:big|large)|exceeds?\s+(?:the\s+)?(?:size\s+)?limit)\b/i.test(failureDetails);
       const fallbackReason = compaction ? "compaction" : grammar ? "tool-grammar"
-        : classification === "failed" ? "failed" : undefined;
+        : classification === "failed" && !toolActivity ? "failed" : undefined;
       if (fallbackReason) {
         const summary = fallbackReason === "failed" ? `${backend.label} failed.`
           : `${backend.label} ${compaction ? "could not finish compacting its conversation" : "exceeded its tool-call grammar limit"}.`;
         step(turn, backend.label, fallbackReason);
-        change = { reason: fallbackReason, from: backend.label };
+        change = { reason: fallbackReason === "failed" ? "unavailable" : fallbackReason, from: backend.label };
         exhaustion = fallbackReason === "failed"
           ? `No compatible backend remains after ${backend.label} failed.`
           : `No compatible backend remains. ${summary}`;
@@ -987,6 +985,10 @@ class Session {
           });
         }
         continue;
+      }
+      if (classification === "failed" && toolActivity) {
+        step(turn, backend.label, "failed");
+        throw new Error(`${backend.label} failed after tool activity. Check prior work before continuing.`);
       }
       const resetAt = !rateLimitEvidence || rateLimitEvidence.model === backend.modelId
         ? providerResetAt(failure, Date.now()) : undefined;
