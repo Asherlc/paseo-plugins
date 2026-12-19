@@ -1,4 +1,4 @@
-Cheapskate adds a model to Paseo's regular picker. The model runs on an ordered chain of models from your existing Paseo providers. If a backend hits a quota, rate limit, or tool-call grammar limit, Cheapskate continues in the same chat and workspace using the next entry.
+Cheapskate adds a model to Paseo's regular picker. The model runs on an ordered chain of models from your existing Paseo providers. If a backend fails to start or run a turn, hits a quota or rate limit, or reaches a tool-call grammar limit, Cheapskate continues in the same chat and workspace using the next compatible entry. Provider overload failover is opt-in.
 
 ## Setup
 
