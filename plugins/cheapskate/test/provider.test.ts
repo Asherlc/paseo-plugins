@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 import { PROVIDER_PROTOCOL_VERSION, type ProviderEvent } from "@getpaseo/plugin/server/provider";
 import type { PaseoApi } from "../server/backend.ts";
@@ -486,7 +487,7 @@ test("provider failures advance the chain and preserve failure safeguards", asyn
     "same-model rate limit", "stale rate limit", "provider 403", "ordinary failure",
     "ordinary exhaustion", "startup failure", "registered startup failure", "send rejection",
     "timeout send rejection", "send rejection after start", "tool progress failure",
-    "disconnect then send rejection", "wrong backend ID", "wrong backend mode",
+    "disconnect then send rejection", "wrong backend ID", "wrong backend mode", "silent timeout fallback",
   ]) {
     const staleRate = scenario === "stale rate limit";
     const masked = scenario.endsWith("rate limit");
@@ -497,6 +498,7 @@ test("provider failures advance the chain and preserve failure safeguards", asyn
     const toolProgressFailure = scenario === "tool progress failure";
     const timeoutSendRejection = scenario === "timeout send rejection";
     const wrongBackend = scenario === "wrong backend ID" || scenario === "wrong backend mode";
+    const silentTimeout = scenario === "silent timeout fallback";
     const ordinary = scenario === "ordinary failure" || scenario === "ordinary exhaustion" || startupFailure
       || scenario === "send rejection" || toolProgressFailure;
     const provider403 = scenario === "provider 403";
@@ -506,7 +508,8 @@ test("provider failures advance the chain and preserve failure safeguards", asyn
     const compaction = scenario === "compaction fallback";
     const reason = compaction ? "compaction" : "tool-grammar";
     const description = compaction ? "could not finish compacting its conversation" : "exceeded its tool-call grammar limit";
-    await t.test(scenario, { timeout: 5000 }, async () => {
+    await t.test(scenario, { timeout: 5000 }, async (subtest) => {
+      if (silentTimeout) subtest.mock.timers.enable({ apis: ["setTimeout"] });
       process.env.PASEO_HOME = join(home, scenario);
       const usageStore = createUsageStore();
       const headline = "Upstream error from Recursive: Failed to compile structural_tag grammar:";
@@ -520,7 +523,7 @@ test("provider failures advance the chain and preserve failure safeguards", asyn
         { provider: "alt", id: "alt/free", label: "Another Free Model" },
       ];
       const chain = models.map(({ provider, id }) => `${provider}/${id}`);
-      const route = masked || provider403 || ordinary
+      const route = masked || provider403 || ordinary || silentTimeout
         ? [chain[0]!, "alt/alt/free"]
         : hasFallback ? chain : chain.slice(0, 2);
       const syntheticFailures = new Map<string, { error: string; diagnostic?: string }>();
@@ -543,6 +546,8 @@ test("provider failures advance the chain and preserve failure safeguards", asyn
       };
       const registeredWorkers = new Map<string, RegisteredWorker>();
       const createdAgentIds: string[] = [];
+      const firstSendStarted = Promise.withResolvers<void>();
+      let reloadCount = 0;
       const archivedWorkerIds: string[] = [];
       const owner = {
         agent: { workspaceId: "workspace", metadata: {} },
@@ -566,7 +571,7 @@ test("provider failures advance the chain and preserve failure safeguards", asyn
         ].join("\n"), { mode: 0o700 });
       }
       type BackendEvent = { event: {
-        type: "turn_started" | "turn_completed" | "turn_failed" | "subscription_restored" | "timeline"; turnId?: string;
+        type: "turn_started" | "turn_completed" | "turn_failed" | "turn_canceled" | "subscription_restored" | "timeline"; turnId?: string;
         error?: string; diagnostic?: string;
         usage?: { inputTokens: number; cachedInputTokens: number; outputTokens: number };
         item?: {
@@ -623,6 +628,11 @@ test("provider failures advance the chain and preserve failure safeguards", asyn
                 listener = callback;
                 return Object.assign(() => {}, { ready: Promise.resolve() });
               } },
+              reload: async () => {
+                reloadCount++;
+                if (silentTimeout && provider === chain[0]) listener({ event: { type: "turn_canceled", turnId: agentId } });
+                return {};
+              },
               send: async () => {
                 if (scenario === "send rejection" && provider === chain[0]) {
                   throw new Error("Synthetic provider send rejection");
@@ -639,6 +649,10 @@ test("provider failures advance the chain and preserve failure safeguards", asyn
                 listener({ event: { type: "turn_started", turnId: agentId } });
                 if (sendRejectionAfterStart && provider === chain[0]) {
                   throw new Error("Synthetic provider send rejection after start");
+                }
+                if (silentTimeout && provider === chain[0]) {
+                  firstSendStarted.resolve();
+                  return;
                 }
                 if (toolProgressFailure && provider === chain[0]) {
                   listener({ event: { type: "timeline", turnId: agentId,
@@ -708,8 +722,24 @@ test("provider failures advance the chain and preserve failure safeguards", asyn
           },
         });
 
+        if (silentTimeout) {
+          await firstSendStarted.promise;
+          await setImmediate();
+          subtest.mock.timers.tick(60_000);
+          await setImmediate();
+        }
+
         const outcome = await finished.promise;
         assert.equal(outcome.state, willFallback ? "completed" : "failed");
+        if (silentTimeout) {
+          assert.deepEqual(attempts, route);
+          assert.equal(reloadCount, 1);
+          assert.deepEqual(receipts[0]?.steps.map(({ result }) => result), ["failed", "answered"]);
+          assert.ok(events.some((event) => event.type === "timeline.item" && event.item.type === "notification"
+            && /silent and timed out.*Trying/i.test(event.item.message)));
+          assert.equal(outcome.error, undefined);
+          return;
+        }
         if (toolProgressFailure) {
           assert.deepEqual(attempts, [chain[0]]);
           assert.deepEqual(receipts[0]?.steps.map(({ result }) => result), ["failed"]);

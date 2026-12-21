@@ -47,7 +47,7 @@ type BackendOutcome =
 const cursorPlanNotice = "Upgrade your plan to continue";
 
 export async function runBackend({
-  agent, isCursor, sessionId, turnId, attemptId, message, signal, emit,
+  agent, isCursor, sessionId, turnId, attemptId, message, signal, emit, timeoutMs,
 }: {
   agent: PaseoAgentHandle;
   isCursor: boolean;
@@ -57,6 +57,7 @@ export async function runBackend({
   message: Message;
   signal: AbortSignal;
   emit(event: ProviderEvent): void;
+  timeoutMs?: number;
 }): Promise<BackendOutcome> {
   const completion = Promise.withResolvers<BackendOutcome>();
   const cancel = () => completion.resolve({ state: "canceled" });
@@ -69,6 +70,35 @@ export async function runBackend({
   let disconnected = false;
   let textItem: { type: "assistant_message" | "reasoning"; key?: string; id: string; text: string } | undefined;
   let checkingCursorPlanNotice = isCursor;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let meaningful = false;
+  let stoppingForTimeout = false;
+
+  function meaningfulActivity() {
+    meaningful = true;
+    if (timer) clearTimeout(timer);
+    timer = undefined;
+  }
+
+  function armTimeout() {
+    if (meaningful || timer || timeoutMs === undefined) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      stoppingForTimeout = true;
+      void agent.reload().then((result) => {
+        if (!result) throw new Error("Paseo did not confirm that the backend stopped.");
+        completion.resolve({ state: "failed", error: {
+          message: "The backend was silent for too long. Cheapskate stopped it and will try the next backend.",
+          code: "cheapskate_backend_timeout",
+        }, toolActivity });
+      }).catch((error: unknown) => {
+        completion.resolve({ state: "failed", error: {
+          message: `The backend timed out and could not be stopped safely: ${error instanceof Error ? error.message : "stop failed"}`,
+          code: "cheapskate_backend_disconnect",
+        }, toolActivity });
+      });
+    }, timeoutMs);
+  }
 
   function publishText({ type, id, text }: NonNullable<typeof textItem>) {
     emit({ type: "timeline.item", sessionId, item: { type, id, text } });
@@ -107,6 +137,7 @@ export async function runBackend({
 
     switch (event.type) {
       case "turn_completed": {
+        meaningfulActivity();
         // Cursor sends this limit as assistant text followed by a normal completion.
         if (checkingCursorPlanNotice && textItem?.type === "assistant_message" && textItem.text.trim() === cursorPlanNotice) {
           checkingCursorPlanNotice = false;
@@ -120,12 +151,16 @@ export async function runBackend({
         break;
       }
       case "turn_canceled":
+        if (stoppingForTimeout) break;
+        meaningfulActivity();
         completion.resolve({ state: "canceled" });
         break;
       case "turn_failed":
+        meaningfulActivity();
         completion.resolve({ state: "failed", error: { message: event.error, code: event.code, diagnostic: event.diagnostic }, toolActivity });
         break;
       case "permission_requested": {
+        meaningfulActivity();
         flushCursorPlanNotice();
         const { id, name, kind, title, description, actions } = event.request;
         pending.add(id);
@@ -149,6 +184,10 @@ export async function runBackend({
       case "timeline": {
         const item = event.item;
         if (item.type === "tool_call") toolActivity = true;
+        if (item.type === "tool_call" || ((item.type === "assistant_message" || item.type === "reasoning")
+          && item.text.trim() && !(item.type === "assistant_message" && item.text.startsWith("[System Error]")))) {
+          meaningfulActivity();
+        }
         // The wrapper already emitted the user's message. Backend errors are handled by routing.
         if (item.type === "user_message" || item.type === "error" || item.type === "plugin") break;
         if (item.type === "assistant_message" || item.type === "reasoning") {
@@ -187,6 +226,7 @@ export async function runBackend({
     accepting = true;
     try {
       await agent.send(message.text, { images: message.images, attachments: message.attachments });
+      armTimeout();
     } catch (error) {
       const code = error && typeof error === "object" && "code" in error && typeof error.code === "string"
         ? error.code : undefined;
@@ -210,6 +250,7 @@ export async function runBackend({
     }
     return await completion.promise;
   } finally {
+    if (timer) clearTimeout(timer);
     signal.removeEventListener("abort", cancel);
     unsubscribe();
     flushCursorPlanNotice();

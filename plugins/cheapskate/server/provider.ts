@@ -895,6 +895,7 @@ class Session {
         const outcome = signal.aborted ? { state: "canceled" as const } : await runBackend({
           agent, isCursor: backend.id === "cursor" || backend.family === "cursor",
           sessionId: this.id, turnId: turn.id, attemptId, message: prompt, signal,
+          timeoutMs: backend.family === "codex" && backend.modelId === "gpt-6-luna" ? 180_000 : 60_000,
           emit: (event) => event.type === "timeline.item" ? this.record(event.item) : this.emit(event),
         }).finally(async () => {
           turn.activeBackend = undefined;
@@ -971,7 +972,8 @@ class Session {
       const fallbackReason = compaction ? "compaction" : grammar ? "tool-grammar"
         : classification === "failed" && !toolActivity ? "failed" : undefined;
       if (fallbackReason) {
-        const summary = fallbackReason === "failed" ? `${backend.label} failed.`
+        const summary = failure.code === "cheapskate_backend_timeout" ? `${backend.label} was silent and timed out.`
+          : fallbackReason === "failed" ? `${backend.label} failed.`
           : `${backend.label} ${compaction ? "could not finish compacting its conversation" : "exceeded its tool-call grammar limit"}.`;
         step(turn, backend.label, fallbackReason);
         change = { reason: fallbackReason === "failed" ? "unavailable" : fallbackReason, from: backend.label };
