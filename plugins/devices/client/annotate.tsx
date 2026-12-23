@@ -1,9 +1,9 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useComposers, useRpc } from "@getpaseo/plugin/client";
+import { useAgent, useAgents, useComposers, useRpc } from "@getpaseo/plugin/client";
 import { Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Image, type GestureResponderEvent, type LayoutChangeEvent, Text, useWindowDimensions, View } from "react-native";
-import { annotationText, MAX_MARKS, MAX_NOTE_CHARS, type Mark } from "../shared/annotation";
+import { annotationText, canReceiveAnnotation, MAX_MARKS, MAX_NOTE_CHARS, type Mark } from "../shared/annotation";
 import { annotateRpc, frameRpc, type Device } from "../shared/contracts";
 import { useAction } from "./data";
 import { Button } from "./ui";
@@ -15,7 +15,7 @@ type Tool = "point" | "box";
 
 /**
  * Grabs one frame of a booted simulator, lets the user place numbered points and boxes on it,
- * then saves the marked copy and appends its path plus the comments to the owning chat's draft. Nothing is
+ * then saves the marked copy and appends its path plus the comments to the selected chat's draft. Nothing is
  * sent: the user reviews the draft and presses Send themselves.
  */
 export function Annotate({ theme, hostId, device, workspace, agentId }: {
@@ -36,9 +36,20 @@ export function Annotate({ theme, hostId, device, workspace, agentId }: {
   const [adding, setAdding] = useState(false);
   const c = theme.colors;
 
-  // The owner is pinned when the frame is captured: a claim changing mid-annotation must not send
-  // the notes to a different chat. Reactive, per host: no global client binding.
-  const composers = useComposers({ agentId: shot?.agentId ?? "" });
+  // A claim is only a default at capture time. Never silently switch the draft.
+  const agents = useAgents({
+    hosts: [hostId],
+    where: (agent) => canReceiveAnnotation(agent, workspace.workspaceId),
+    orderBy: ["lastActivityAt", "desc"],
+  });
+  const selectedId = agents.find(({ id }) => id === shot?.agentId)?.id;
+  const [composer] = useComposers({ agentId: selectedId ?? "" });
+  // The chat can close or its draft can change while the host saves the picture.
+  const destination = useRef<typeof composer | undefined>(composer);
+  useLayoutEffect(() => {
+    destination.current = composer;
+    return () => { destination.current = undefined; };
+  }, [composer]);
 
   function reset() {
     setShot(null);
@@ -69,8 +80,7 @@ export function Annotate({ theme, hostId, device, workspace, agentId }: {
   const add = (mark: Mark) => setMarks((current) => (current.length >= MAX_MARKS ? current : [...current, mark]));
 
   async function addToDraft() {
-    const owner = shot?.agentId;
-    if (!shot || !owner || !marks.length || adding || capturing || busy) return;
+    if (!shot || !selectedId || !composer || !marks.length || adding || capturing || busy) return;
     setAdding(true);
     try {
       const saved = await perform(
@@ -78,7 +88,7 @@ export function Annotate({ theme, hostId, device, workspace, agentId }: {
           save({
             ...workspace,
             deviceId: device.id,
-            agentId: owner,
+            agentId: selectedId,
             jpeg: shot.jpeg,
             width: shot.width,
             height: shot.height,
@@ -87,15 +97,15 @@ export function Annotate({ theme, hostId, device, workspace, agentId }: {
         true,
       );
       if (!saved) return; // saving failed: keep the notes so the user can retry
-      const composer = composers[0];
-      if (!composer) {
+      const draft = destination.current;
+      if (!draft) {
         toast.error("That chat isn't available any more");
         return; // keep the notes: a handoff failure must not throw away the work
       }
       const note = annotationText(saved.path, marks);
       try {
-        // Append with a blank line, preserving whatever is already in the draft (and the selection).
-        composer.setPrompt(composer.prompt ? `${composer.prompt}\n\n${note}` : note);
+        // Append without overwriting the existing draft.
+        draft.setPrompt(draft.prompt ? `${draft.prompt}\n\n${note}` : note);
       } catch (error) {
         toast.error(
           `Couldn't add the comments to the draft: ${
@@ -106,13 +116,13 @@ export function Annotate({ theme, hostId, device, workspace, agentId }: {
       }
       toast.show("Added to the draft. Review and send when you're ready.", { variant: "success" });
       reset();
-      void composer.focus().catch(() => {});
+      void draft.focus().catch(() => {});
     } finally {
       setAdding(false);
     }
   }
 
-  const canAdd = Boolean(shot?.agentId && marks.length && !adding && !capturing && !busy);
+  const canAdd = Boolean(selectedId && composer && marks.length && !adding && !capturing && !busy);
   return (
     <>
       <Button
@@ -200,11 +210,25 @@ export function Annotate({ theme, hostId, device, workspace, agentId }: {
               ) : (
                 <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>No marks yet.</Text>
               )}
-              {shot && !shot.agentId ? (
-                <Text style={{ color: c.statusWarning, fontSize: 12 }}>
-                  No chat owns this simulator yet. In the chat that should receive it, select this
-                  simulator with the devices picker's use_device, then capture again.
-                </Text>
+              <Text style={{ color: c.foreground, fontWeight: "600" }}>Destination chat</Text>
+              {agents.length ? (
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                  {agents.map(({ id }) => (
+                    <AgentChoiceButton
+                      key={id}
+                      id={id}
+                      theme={theme}
+                      selected={id === selectedId}
+                      disabled={adding}
+                      onPress={() => setShot({ ...shot, agentId: id })}
+                    />
+                  ))}
+                </View>
+              ) : (
+                <Text style={{ color: c.foregroundMuted }}>Open a chat in this workspace to add the screenshot.</Text>
+              )}
+              {agents.length > 0 && shot.agentId && !composer ? (
+                <Text style={{ color: c.statusWarning }}>That chat is unavailable. Choose another chat.</Text>
               ) : null}
               <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
                 <Button theme={theme} label="Cancel" disabled={busy || adding} onPress={reset} />
@@ -221,6 +245,26 @@ export function Annotate({ theme, hostId, device, workspace, agentId }: {
         </Modal.Content>
       </Modal>
     </>
+  );
+}
+
+function AgentChoiceButton({ id, theme, selected, disabled, onPress }: {
+  id: string;
+  theme: PluginTheme;
+  selected: boolean;
+  disabled: boolean;
+  onPress(): void;
+}) {
+  const name = useAgent(id, (agent) => agent.title || agent.provider);
+  return (
+    <Button
+      theme={theme}
+      primary={selected}
+      icon={selected ? "Check" : undefined}
+      disabled={disabled}
+      label={`${name ?? "Chat"} · ${id.slice(0, 8)}`}
+      onPress={onPress}
+    />
   );
 }
 

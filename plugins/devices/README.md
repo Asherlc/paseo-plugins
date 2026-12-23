@@ -8,7 +8,7 @@ paseo plugin install git:Asherlc/paseo-plugins:plugins/devices
 
 For a revision on a branch, pass `--ref` with its branch name or commit. See the [overview](OVERVIEW.md) for requirements and device controls.
 
-Open **Device → More actions → Annotate** on a booted iOS simulator. Add pins or drag boxes, write your notes, then use **Add to draft** to move the marked screenshot's file path and notes into the chat whose agent last selected that simulator with `use_device`. If no chat has claimed it, select the simulator from that chat's devices picker first. Nothing is sent automatically.
+Open **Device → More actions → Annotate** on a booted iOS simulator. Add pins or boxes, write your notes, and choose a **Destination chat** in this workspace. If a chat selected the simulator with `use_device`, it starts selected when available. You can change the destination without losing your marks or changing who controls the device. **Add to draft** appends the marked screenshot’s path and notes to the selected chat. Review the draft before sending.
 
 ## SwiftUI previews
 

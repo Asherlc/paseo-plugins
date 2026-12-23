@@ -7,6 +7,14 @@ export const MAX_SIDE = 4096;
 export const MAX_PIXELS = 8_000_000;
 export const MAX_JPEG_CHARS = 4_000_000;
 
+/** Both the chat picker and the save handler use this workspace boundary. */
+export function canReceiveAnnotation(
+  agent: { workspaceId?: string; background?: boolean; status: string; archivedAt?: string | null },
+  workspaceId: string,
+): boolean {
+  return agent.workspaceId === workspaceId && !agent.background && agent.status !== "closed" && !agent.archivedAt;
+}
+
 const unit = z.number().min(0).max(1);
 
 /** One numbered mark. Coordinates are fractions of the picture, origin top-left. */

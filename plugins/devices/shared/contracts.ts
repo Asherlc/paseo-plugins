@@ -36,7 +36,7 @@ const assignment = z.object({
   workspaceName: z.string(),
   directory: z.string(),
   deviceId,
-  // the agent that last chose this device with use_device; annotations go to its chat.
+  // The last chat to select this device is the default annotation destination.
   // absent on assignments saved before this existed, which are therefore unclaimed.
   agentId: z.string().optional(),
 });
@@ -128,9 +128,8 @@ export const annotateRpc = defineRpc({
   name: "devices.annotate",
   input: workspace.extend({
     deviceId,
-    // the owner pinned when the screenshot was captured: the RPC refuses a device whose
-    // owner has changed since, so an annotation can't land in another chat's draft.
-    agentId: z.string(),
+    // The chosen draft belongs to a chat in the same workspace.
+    agentId: z.string().min(1),
     jpeg: z.string().min(1).max(MAX_JPEG_CHARS).regex(/^[A-Za-z0-9+/]+={0,2}$/),
     width: z.number().int().min(1).max(MAX_SIDE),
     height: z.number().int().min(1).max(MAX_SIDE),

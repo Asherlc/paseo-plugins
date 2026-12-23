@@ -7,7 +7,7 @@ import type WebSocketType from "ws";
 import type { Device } from "../shared/contracts";
 import { keyEvents } from "../shared/keyboard";
 import { run, sleep, waitFor } from "./exec";
-import type { Frame } from "./frames";
+import { forget, type Frame } from "./frames";
 import { ADDON_NODE, pluginDir, pluginRequire } from "./paths";
 
 const WebSocket = pluginRequire("ws") as typeof WebSocketType;
@@ -23,20 +23,24 @@ export async function iosAvailability(): Promise<{ available: boolean; reason: s
   }
 }
 
-type SimctlDevice = { udid: string; name: string; state: string; deviceTypeIdentifier: string };
+type SimctlDevice = { isAvailable: boolean; udid: string; name: string; state: string; deviceTypeIdentifier: string };
 const kinds = new Map<string, { type: string; runtime: string }>();
 
-export async function listIos(): Promise<Omit<Device, "owned" | "agentTools" | "error">[]> {
-  const json = JSON.parse(await simctl(["list", "devices", "available", "-j"])) as {
+export async function listIos() {
+  const json = JSON.parse(await simctl(["list", "devices", "-j"])) as {
     devices: Record<string, SimctlDevice[]>;
   };
-  const result: Omit<Device, "owned" | "agentTools" | "error">[] = [];
-  for (const [runtime, devices] of Object.entries(json.devices)) {
+  kinds.clear();
+  const known = new Set<string>();
+  const devices: Omit<Device, "owned" | "agentTools" | "error">[] = [];
+  for (const [runtime, entries] of Object.entries(json.devices)) {
     if (!runtime.includes("SimRuntime.iOS-")) continue;
     const version = runtime.replace(/^.*SimRuntime\.iOS-/, "").replace(/-/g, ".");
-    for (const d of devices) {
+    for (const d of entries) {
+      known.add(`ios:${d.udid}`);
+      if (!d.isAvailable) continue;
       kinds.set(d.udid, { type: d.deviceTypeIdentifier, runtime });
-      result.push({
+      devices.push({
         id: `ios:${d.udid}`,
         platform: "ios",
         name: d.name,
@@ -46,7 +50,7 @@ export async function listIos(): Promise<Omit<Device, "owned" | "agentTools" | "
       });
     }
   }
-  return result;
+  return { known, devices };
 }
 
 export async function bootIos(udid: string): Promise<void> {
@@ -147,7 +151,6 @@ interface Session {
   udid: string;
   socket: string;
   frame?: Frame;
-  seq: number;
   lastUsed: number;
   closed: boolean;
   // consecutive stream failures; the simulator is presumed gone after a few
@@ -156,6 +159,8 @@ interface Session {
   ws?: Promise<WebSocketType>;
 }
 
+// Frame IDs must survive reconnects: a client may still have the previous session’s last frame.
+let seq = 0;
 const sessions = new Map<string, Promise<Session>>();
 const SOI = Buffer.from([0xff, 0xd8]);
 const EOI = Buffer.from([0xff, 0xd9]);
@@ -187,7 +192,7 @@ function readStream(s: Session): void {
         if (end < 0) break;
         const image = pending.subarray(start, end + 2);
         // an unchanged screen keeps its seq, so a polling panel can skip it
-        if (!s.frame?.image.equals(image)) s.frame = { seq: ++s.seq, image: Buffer.from(image) };
+        if (!s.frame?.image.equals(image)) s.frame = { seq: ++seq, image: Buffer.from(image) };
         pending = pending.subarray(end + 2);
       }
       if (pending.length > 16 * 1024 * 1024) pending = Buffer.alloc(0);
@@ -205,7 +210,7 @@ function session(udid: string): Promise<Session> {
     .catch(() => "")
     .then(startHelper)
     .then(({ socket }) => {
-      const s: Session = { udid, socket, seq: 0, lastUsed: Date.now(), closed: false, failures: 0 };
+      const s: Session = { udid, socket, lastUsed: Date.now(), closed: false, failures: 0 };
       readStream(s);
       return s;
     });
@@ -216,6 +221,7 @@ function session(udid: string): Promise<Session> {
 
 function forgetSession(s: Session): void {
   s.closed = true;
+  forget("ios:" + s.udid);
   s.stream?.destroy();
   void s.ws?.then(
     (ws) => ws.close(),

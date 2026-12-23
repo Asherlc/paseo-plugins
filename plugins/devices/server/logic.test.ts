@@ -777,3 +777,40 @@ test("the picker offers list_previews and open_preview and routes them to shared
   assert.match(answers[4].result.content[0].text, /previewId/);
   assert.deepEqual(calls, ["list:b:-", "list:b:ios:1", "open:b:home/empty:-"]);
 });
+
+test("any open foreground chat in this workspace can receive annotations", async () => {
+  const { canReceiveAnnotation } = await import("../shared/annotation");
+  const chat = { workspaceId: "a", status: "idle" };
+  assert.ok(canReceiveAnnotation(chat, "a"));
+  assert.ok(canReceiveAnnotation({ ...chat, status: "running" }, "a"));
+  assert.equal(canReceiveAnnotation(chat, "b"), false);
+  assert.equal(canReceiveAnnotation({ ...chat, status: "closed" }, "a"), false);
+  assert.equal(canReceiveAnnotation({ ...chat, archivedAt: "2026-01-01" }, "a"), false);
+  assert.equal(canReceiveAnnotation({ ...chat, background: true }, "a"), false);
+});
+
+test("deleted iOS simulators lose stale grants and targets, while unavailable devices survive", async (t) => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), "devices-inventory-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const onDisk = mkdtempSync(path.join(directory, "present-"));
+  const present = `ios:${path.basename(onDisk)}`;
+  const keep = ["ios:unavailable", "ios:starting", present, "android:physical"];
+  for (const id of [...keep, "ios:permission", "ios:deleted"]) await state.allowAgentTools(id, true);
+  await state.addAssignment(A, "ios:deleted", false);
+  await state.setOwned("ios:deleted", true);
+  await state.setTarget("a", "ios:deleted", "chat");
+  const tracked = state.trackedDeviceIds();
+  const booting = new Map([["ios:starting", true]]);
+  await state.allowAgentTools("ios:new", true); // added after inventory began
+  assert.equal(await state.forgetDeletedSimulators(tracked, new Set(), booting, directory), false);
+  const known = new Set(["ios:unavailable"]);
+  assert.ok(await state.forgetDeletedSimulators(tracked, known, booting, directory));
+  assert.equal(state.holderOf("ios:deleted"), undefined);
+  assert.equal(state.isOwned("ios:deleted"), false);
+  assert.equal(state.trackedDeviceIds().has("ios:deleted"), false);
+  assert.equal(state.agentToolsAllowed("ios:permission"), false);
+  for (const id of [...keep, "ios:new"]) {
+    assert.ok(state.agentToolsAllowed(id));
+    await state.allowAgentTools(id, false);
+  }
+});

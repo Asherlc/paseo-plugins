@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { Assignment } from "../shared/contracts";
@@ -137,8 +137,44 @@ export async function setOwned(deviceId: string, owned: boolean): Promise<void> 
   await save();
 }
 
+/** Only forget iOS metadata when both simctl (including unavailable runtimes)
+ * and CoreSimulator's on-disk device set agree that a simulator is gone. */
+export async function forgetDeletedSimulators(
+  tracked: Set<string>,
+  known: Set<string>,
+  booting: ReadonlyMap<string, unknown>,
+  directory = path.join(os.homedir(), "Library", "Developer", "CoreSimulator", "Devices"),
+): Promise<boolean> {
+  if (!known.size) return false;
+  let changed = false;
+  for (const id of tracked) {
+    if (!id.startsWith("ios:") || known.has(id) || booting.has(id)) continue;
+    try {
+      await stat(path.join(directory, id.slice(4)));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || booting.has(id)) continue;
+      await setOwned(id, false);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 export const isInside = (cwd: string, dir: string) =>
   cwd === dir || cwd.startsWith(dir.endsWith(path.sep) ? dir : dir + path.sep);
+
+/**
+ * All device ids this state knows about: agent tools, owned devices, assignments and targets.
+ * A device that's in none of these lists is only a simctl-visible one.
+ */
+export function trackedDeviceIds(): Set<string> {
+  const ids = new Set<string>();
+  for (const id of state.agentTools) ids.add(id);
+  for (const id of state.owned) ids.add(id);
+  for (const a of state.assignments) ids.add(a.deviceId);
+  for (const id of Object.values(state.targets)) ids.add(id);
+  return ids;
+}
 
 /**
  * An assignment of the workspace containing cwd (the deepest directory wins), for its workspace.
