@@ -15,6 +15,8 @@ its workspace: another workspace sees it as in use and has to take it over expli
 **New copy** to get its own simulator (same model and iOS version) or another instance of the same
 emulator, so parallel workspaces each test on their own. A device that leaves the host, like an
 unplugged phone, stays with its workspace as a missing device until it returns or you release it.
+Devices clears saved assignments and permissions for deleted iOS simulators only after checking
+both the full simulator list and the device directory. Unavailable runtimes keep their records.
 
 Agents can drive a workspace's devices with
 [agent-device](https://github.com/callstack/agent-device) tools: accessibility snapshots, taps,
@@ -72,11 +74,11 @@ the plugin runs.
 The picture is a stream of still frames, several per second, not video.
 
 On a booted iOS simulator, open **More actions → Annotate** to capture the current screen. Tap to
-place a numbered point or drag to place a box. Add a comment to each mark and press **Add to draft**.
-Paseo saves a marked JPEG in the plug-in's private data folder and adds its path and comments to the
-draft of the chat whose agent last claimed that simulator with the devices picker's `use_device`. If
-no chat has claimed it yet, have that chat select the simulator with `use_device` first. Nothing is
-sent: you review the draft and press Send yourself.
+place a numbered point or drag to place a box. Add comments and choose a **Destination chat** in
+the workspace. The last chat to select the simulator is the default when available. Switching
+chats keeps your marks and leaves device control unchanged. **Add to draft** saves a marked JPEG
+in the plugin’s private data folder and appends its path and your comments to that chat’s draft.
+Review the draft and press Send when ready.
 
 On a booted iOS simulator, **More actions → Previews** lists named states from the workspace's
 `paseo-previews.json`: a separate SwiftUI preview app and its Xcode scheme. Choose one to build and

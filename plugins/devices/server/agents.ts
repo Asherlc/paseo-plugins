@@ -54,7 +54,7 @@ async function writeAgentConfig(assignment: Assignment): Promise<string> {
 
 /**
  * After a preview starts, point the workspace's device tools at its simulator and record which chat
- * claimed it, so interaction works and annotation drafts reach that chat's Device panel.
+ * claimed it as the default destination for annotations.
  */
 export async function claimPreviewTarget(
   workspaceId: string,
@@ -116,7 +116,7 @@ const NO_DEVICE =
 
 const USE_DEVICE =
   "Before driving a device, call `device-picker`'s use_device with the simulator you'll use. " +
-  "That claim tells the Device panel which chat to send your screenshot annotations to. " +
+  "This makes your chat the default destination for screenshot annotations. " +
   "For isolated component work, check `device-picker`'s list_previews for named SwiftUI states.";
 
 /**

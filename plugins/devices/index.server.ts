@@ -12,7 +12,7 @@ import {
   powerRpc,
   type Device,
 } from "./shared/contracts";
-import { MAX_PIXELS } from "./shared/annotation";
+import { canReceiveAnnotation, MAX_PIXELS } from "./shared/annotation";
 import { CATALOG_GUIDANCE, type PreviewStatus } from "./shared/previews";
 import * as android from "./server/android";
 import { PICKER_SOCKET, claimPreviewTarget, injectDeviceTools, syncAgentConfigs } from "./server/agents";
@@ -27,6 +27,7 @@ import {
   agentToolsAllowed,
   allowAgentTools,
   assignments,
+  forgetDeletedSimulators,
   holderOf,
   isOwned,
   loadState,
@@ -35,6 +36,7 @@ import {
   setOwned,
   setTarget,
   targetOf,
+  trackedDeviceIds,
 } from "./server/state";
 
 type Platform = { available: boolean; reason: string };
@@ -108,8 +110,14 @@ async function listPlatform(
 
 async function loadListing() {
   const [iosOk, androidOk] = await available();
+  // Snapshot before simctl starts so a concurrent creation isn't mistaken for a deletion.
+  const tracked = trackedDeviceIds();
   const [iosList, androidList] = await Promise.all([
-    listPlatform(iosOk, ios.listIos),
+    listPlatform(iosOk, async () => {
+      const { known, devices } = await ios.listIos();
+      if (await forgetDeletedSimulators(tracked, known, booting)) await syncAgentConfigs();
+      return devices;
+    }),
     listPlatform(androidOk, android.listAndroid),
   ]);
   if (androidList.platform.available) {
@@ -171,7 +179,7 @@ function withStatus(listed: Listed[]): Device[] {
       error: failures.get(id) ?? null,
     });
   }
-  // A held device that left the host (unplugged, deleted in Xcode, or a listing that failed for a
+  // A held device that left the host (unplugged, runtime unavailable, or a listing that failed for a
   // moment) stays its workspace's: shown, so it can be released, and back when it returns.
   for (const { deviceId: id } of assignments()) {
     if (devices.some((d) => d.id === id)) continue;
@@ -385,7 +393,7 @@ export default function contribute(server: PluginServerContext) {
     await ready;
     let deviceId: string;
     if (from.startsWith("ios:")) {
-      const simulators = await ios.listIos();
+      const { devices: simulators } = await ios.listIos();
       const source = simulators.find((d) => d.id === from);
       const base = `${source?.name ?? "iPhone"} (${workspace.workspaceName})`;
       // a second copy for one workspace is "… 2", so the panel's switcher tells them apart
@@ -439,13 +447,15 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  server.handle(annotateRpc, async ({ deviceId, jpeg, width, height, marks, workspaceId, agentId }) => {
+  server.handle(annotateRpc, async ({ deviceId, jpeg, width, height, marks, workspaceId, agentId }, context) => {
     await ready;
     if (!deviceId.startsWith("ios:")) throw new Error("Annotations are for iOS simulators");
-    // a panel a poll behind mustn't save a device another chat now owns into this one's draft
-    const holder = holderOf(deviceId);
-    if (holder?.workspaceId !== workspaceId || holder.agentId !== agentId)
-      throw new Error("That device isn't in this chat any more");
+    const chat = await context.paseo.agents.ref(agentId).refresh();
+    if (!chat || !canReceiveAnnotation(chat.agent, workspaceId))
+      throw new Error("Choose an available chat in this workspace");
+    // A screenshot destination grants no control over the device.
+    if (holderOf(deviceId)?.workspaceId !== workspaceId)
+      throw new Error("This device has left the workspace");
     if (width * height > MAX_PIXELS) throw new Error("The screenshot is too large");
     const path = await saveAnnotation(Buffer.from(jpeg, "base64"), width, height, marks);
     return { path, message: "Screenshot saved" };

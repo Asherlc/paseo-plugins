@@ -298,7 +298,7 @@ function Toolbar({
   hostId: string;
   device: Device;
   workspace: Workspace;
-  // the agent that last claimed this device with use_device: where annotations go
+  // the agent that last claimed this device with use_device: the default destination for annotations
   agentId?: string;
   // from the last picture, so it is right after a remount too
   landscape: boolean;
@@ -373,7 +373,7 @@ function Toolbar({
       {more ? (
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
           {on && device.platform === "ios" ? (
-            <Annotate theme={theme} hostId={hostId} device={device} workspace={workspace} agentId={agentId} />
+            <Annotate key={device.id} theme={theme} hostId={hostId} device={device} workspace={workspace} agentId={agentId} />
           ) : null}
           {on && device.platform === "ios" ? (
             <Previews theme={theme} hostId={hostId} device={device} workspace={workspace} />
