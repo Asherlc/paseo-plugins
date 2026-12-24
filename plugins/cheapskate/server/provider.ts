@@ -21,7 +21,7 @@ import { activeRoute, activeRouteKey, handledPrimaryKey, primaryRequestKey, quot
 import { receiptKind, receiptSchema, type Receipt, type RouteStep } from "../shared/receipt.ts";
 import { parseMessage, runBackend, type PaseoApi } from "./backend.ts";
 import { createCheckpoint, type Checkpoint } from "./checkpoint.ts";
-import { closestThinking, isOpenCodeBuildMode, readControls, resolveBackendPermissions, type BackendControls, type Options } from "./controls.ts";
+import { closestThinking, isOpenCodeBuildMode, readControls, resolveBackendPermissions, UnlistedModelError, type BackendControls, type Options } from "./controls.ts";
 import type { UsageStore } from "./usage.ts";
 import { prepareHandoff, rememberHandoff } from "./handoff.ts";
 import { classifyFailure, providerResetAt, startingBackend } from "./routing.ts";
@@ -138,16 +138,28 @@ async function setBackendMode(agentId: string, mode: string) {
 async function readPermissionSource(
   eligible: string[], preferred: string, mode: string | undefined,
   read: (selection: string) => Promise<BackendControls | undefined>,
-) {
-  const source = await read(preferred);
-  if (!source || !mode || source.modes.some(({ id }) => id === mode)) return source;
+): Promise<{ source?: BackendControls; error?: unknown }> {
+  let source: BackendControls | undefined;
+  try {
+    source = await read(preferred);
+  } catch (error) {
+    // Do not reinterpret a failed primary/preferred read.
+    return { error };
+  }
+  if (!source || !mode || source.modes.some(({ id }) => id === mode)) return { source };
   for (const selection of eligible) {
     if (selection === preferred) continue;
-    const backend = await read(selection);
-    // A failed read cannot tell us whether this mode ID belongs to this backend.
-    if (!backend || backend.modes.some(({ id }) => id === mode)) return backend;
+    try {
+      const backend = await read(selection);
+      if (!backend || backend.modes.some(({ id }) => id === mode)) return { source: backend };
+    } catch (error) {
+      // A retired model still reports its provider's modes. Any other failed read
+      // cannot tell us whether this mode ID belongs to this backend.
+      if (error instanceof UnlistedModelError && !error.modes.some(({ id }) => id === mode)) continue;
+      return { error };
+    }
   }
-  return source;
+  return { source };
 }
 
 async function profileConfig(config: ProviderSessionConfig, dependencies: Dependencies) {
@@ -159,8 +171,8 @@ async function profileConfig(config: ProviderSessionConfig, dependencies: Depend
   const paseo = dependencies.getPaseo();
   const options = { ...config.providerOptions } as Options;
   const backend = paseo && selection
-    ? await readPermissionSource(eligible, selection, config.mode,
-      (selection) => readControls(paseo, selection, config.cwd, options).catch(() => undefined))
+    ? (await readPermissionSource(eligible, selection, config.mode,
+      (selection) => readControls(paseo, selection, config.cwd, options))).source
     : undefined;
   return {
     model,
@@ -375,8 +387,8 @@ class Session {
     const eligible = !previousSelection && preset ? eligibleBackends(preset) : [];
     const selection = previousSelection ?? eligible[0];
     if (paseo && selection) {
-      this.backend = await readPermissionSource(eligible, selection, this.selected.mode,
-        (selection) => readControls(paseo, selection, this.config.cwd, this.selected.options).catch(() => undefined));
+      this.backend = (await readPermissionSource(eligible, selection, this.selected.mode,
+        (selection) => readControls(paseo, selection, this.config.cwd, this.selected.options))).source;
       if (this.backend) {
         this.normalizeLegacyDefault(this.backend);
         if (this.selected.thinking === "auto" && !this.backend.thinking.some(({ id }) => id === "auto")) this.selected.thinking = undefined;
@@ -684,18 +696,14 @@ class Session {
         if (!signal.aborted) return read();
       }
     };
-    let sourceError: unknown;
     // A running chat keeps its permission source even if another provider uses the same mode ID.
-    let source = await readPermissionSource(previousSelection ? [] : eligible, preferred, this.selected.mode, async (selection) => {
+    const sourceResult = await readPermissionSource(previousSelection ? [] : eligible, preferred, this.selected.mode, async (selection) => {
       if (signal.aborted) return undefined;
       if (selection === current?.selection) return current;
-      try {
-        return await readSource(selection);
-      } catch (error) {
-        sourceError = error;
-        return undefined;
-      }
+      return readSource(selection);
     });
+    let source = sourceResult.source;
+    const sourceError = sourceResult.error;
     if (signal.aborted) return "canceled";
     if (!source) throw sourceError ?? new Error("Could not read permission modes for this chain.");
     this.normalizeLegacyDefault(source);
