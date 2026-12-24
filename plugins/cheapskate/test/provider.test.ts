@@ -519,6 +519,23 @@ async function switchedInHarness(t: TestContext, options: {
     timeline: { append: async () => {} },
   };
   type BackendEvent = { event: { type: "turn_started" | "turn_completed"; turnId: string } };
+  const makeWorker = (agentId: string, modeId: string) => {
+    let listener: (value: BackendEvent) => void;
+    const agent = {
+      id: agentId, runtimeInfo: { modeId }, controls: [],
+      refresh: async () => agent,
+      archive: async () => { archived.push(agentId); },
+      timeline: { subscribe: (cb: typeof listener) => { listener = cb; return Object.assign(() => {}, { ready: Promise.resolve() }); } },
+      send: async () => {
+        listener({ event: { type: "turn_started", turnId: agentId } });
+        listener({ event: { type: "turn_completed", turnId: agentId } });
+      },
+    };
+    created.set(agentId, agent);
+    return agent;
+  };
+  const existingWorker = (options.checkpoint.worker as { id?: string; config?: { mode?: string } } | undefined);
+  if (existingWorker?.id) makeWorker(existingWorker.id, existingWorker.config?.mode ?? "agent");
   const paseo = {
     agents: { ref: (id: string) => {
       if (id === ownerId) return owner;
@@ -542,19 +559,7 @@ async function switchedInHarness(t: TestContext, options: {
     workspaces: { ref: () => ({
       agents: { create: async ({ agentId, config }: { agentId: string; config: { provider: string; modeId: string } }) => {
         launches.push({ provider: config.provider, modeId: config.modeId });
-        let listener: (value: BackendEvent) => void;
-        const agent = {
-          id: agentId, runtimeInfo: { modeId: config.modeId }, controls: [],
-          refresh: async () => agent,
-          archive: async () => { archived.push(agentId); },
-          timeline: { subscribe: (cb: typeof listener) => { listener = cb; return Object.assign(() => {}, { ready: Promise.resolve() }); } },
-          send: async () => {
-            listener({ event: { type: "turn_started", turnId: agentId } });
-            listener({ event: { type: "turn_completed", turnId: agentId } });
-          },
-        };
-        created.set(agentId, agent);
-        return agent;
+        return makeWorker(agentId, config.modeId);
       } },
     }) },
   } as unknown as PaseoApi;
@@ -598,15 +603,34 @@ async function switchedInHarness(t: TestContext, options: {
 test("a switched-in session ignores a stale backend permission source", { timeout: 5000 }, async (t) => {
   const h = await switchedInHarness(t, { name: "owner-switchin", checkpoint: { lastSelection: "codex/gpt-6-luna" } });
   try {
-    const outcome = await h.prompt("message-1");
-    assert.equal(outcome.state, "completed", outcome.error?.message);
     const config = h.events.find((event) => event.type === "session.config")?.config;
     assert.ok(config?.modes?.some((mode) => mode.id === "agent"), "switched-in open should expose Cursor modes");
+    assert.deepEqual((await createCheckpoint("owner-switchin").read()).lastSelection, undefined,
+      "switch-in should clear stale routing state so a later resume does not restore the old source");
+    const outcome = await h.prompt("message-1");
+    assert.equal(outcome.state, "completed", outcome.error?.message);
     assert.deepEqual(h.launches, [{ provider: "cursor/default", modeId: "agent" }]);
-    // The switchedIn flag must be cleared after the first validated turn.
     const outcome2 = await h.prompt("message-2");
     assert.equal(outcome2.state, "completed", outcome2.error?.message);
     assert.deepEqual(h.launches, [{ provider: "cursor/default", modeId: "agent" }], "second turn should reuse the same worker");
+  } finally {
+    await h.connection.close();
+  }
+});
+
+test("a switched-in session replaces a saved worker even when it matches", { timeout: 5000 }, async (t) => {
+  const h = await switchedInHarness(t, {
+    name: "owner-switchin-match",
+    checkpoint: {
+      lastSelection: "cursor/default",
+      worker: { id: "old-worker", selection: "cursor/default", inFlight: false, config: { mode: "agent", options: {} } },
+    },
+  });
+  try {
+    const outcome = await h.prompt("message");
+    assert.equal(outcome.state, "completed", outcome.error?.message);
+    assert.deepEqual(h.archived, ["old-worker"]);
+    assert.deepEqual(h.launches, [{ provider: "cursor/default", modeId: "agent" }]);
   } finally {
     await h.connection.close();
   }

@@ -236,8 +236,7 @@ export function createProvider(dependencies: Dependencies): ProviderRegistration
                 const session = owner ? new Session(input.sessionId, owner, input.config, dependencies, emit) : undefined;
                 const preview = session ? undefined : await profileConfig(input.config, dependencies);
                 if (session) {
-                  // A provider switch opens a new session (no persistence) but reuses the
-                  // agent id, so an old checkpoint must not pin permission routing.
+                  // Only a new chat or a provider switch opens without persistence. After a switch, the old worker has missed messages and its backend must not decide the permission modes.
                   await session.restore(!input.persistence);
                   sessions.set(input.sessionId, session);
                 }
@@ -333,7 +332,6 @@ class Session {
   private emit: (event: ProviderEvent) => void;
   private checkpoint;
   private state: Checkpoint = { items: [] };
-  private switchedIn = false;
   private turn?: Turn;
   private backend?: BackendControls;
   private selected: Selection;
@@ -362,14 +360,18 @@ class Session {
     };
   }
 
-  async restore(openedWithoutPersistence = false) {
+  async restore(startFresh = false) {
     this.state = await this.checkpoint.read();
-    this.switchedIn = openedWithoutPersistence && Boolean(this.state.lastSelection || this.state.worker);
+    if (startFresh && (this.state.lastSelection || this.state.worker)) {
+      this.state.lastSelection = undefined;
+      if (this.state.worker) await this.archiveWorker(this.requirePaseo());
+      await this.save();
+    }
     const paseo = this.dependencies.getPaseo();
     const presets = await this.dependencies.getPresets().catch(() => []);
     this.models = presets.length ? presets.map(presetModel) : [baseModel];
     const preset = presets.find(({ id }) => id === this.modelId);
-    const previousSelection = this.switchedIn ? undefined : this.state.lastSelection ?? this.state.worker?.selection;
+    const previousSelection = this.state.lastSelection ?? this.state.worker?.selection;
     const eligible = !previousSelection && preset ? eligibleBackends(preset) : [];
     const selection = previousSelection ?? eligible[0];
     if (paseo && selection) {
@@ -654,13 +656,12 @@ class Session {
     let publishedRoute = activeRoute.safeParse(metadata[activeRouteKey]).data;
     const primaryRequest = metadata[primaryRequestKey];
     const tryPrimary = typeof primaryRequest === "number" && primaryRequest !== metadata[handledPrimaryKey];
-    // Switched-in sessions start from the top of the chain like a new chat.
-    const changedChain = this.switchedIn || (this.state.presetId ?? defaultModel.id) !== preset.id;
+    const changedChain = (this.state.presetId ?? defaultModel.id) !== preset.id;
     const active = oldWorker?.selection;
     const canStay = !changedChain && active && billingDecision(preset.billing, preset.costs[active]) !== "skip";
     const initialSelection = startingBackend(eligible, canStay ? active : undefined, limits, preset.autoReturn, tryPrimary, Date.now());
     const first = chain.indexOf(initialSelection);
-    const previousSelection = this.switchedIn ? undefined : this.state.lastSelection ?? oldWorker?.selection;
+    const previousSelection = this.state.lastSelection ?? oldWorker?.selection;
     const current = this.backend;
     const preferred = current && (previousSelection || eligible.includes(current.selection))
       ? current.selection : previousSelection ?? primary;
@@ -707,9 +708,6 @@ class Session {
     if (intent.mode && mustValidateMode && !source.modes.some(({ id }) => id === intent.mode)) {
       throw new Error(`No available backend in this chain offers permission mode ${intent.mode}.`);
     }
-    // A switched-in session has been validated against the current chain; clear the
-    // flag so later turns in this session behave like normal non-switched runs.
-    this.switchedIn = false;
     if (tryPrimary) await ownerAgent.setMetadata({ [handledPrimaryKey]: primaryRequest }).catch(() => {});
     let change: RouteChange | undefined;
     if (oldWorker && initialSelection !== oldWorker.selection) {
