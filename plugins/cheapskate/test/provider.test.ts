@@ -132,8 +132,11 @@ test("a switch retains a saved requirement evicted from the replay buffer", { ti
 test("a new archive can recover earlier history from a legacy session", { timeout: 5000 }, (t) =>
   assertCursorRouting(t, { lastChunk: "plan to continue", fallsThrough: true, history: "legacy" }));
 
+test("Cursor out-of-usage failure after tool activity falls through", { timeout: 5000 }, (t) =>
+  assertCursorRouting(t, { lastChunk: null, fallsThrough: true, outOfUsageAfterTool: true }));
+
 async function assertCursorRouting(t: TestContext, {
-  lastChunk, fallsThrough, history, requestedMode, mapToCursor, coldStart, primaryRead,
+  lastChunk, fallsThrough, history, requestedMode, mapToCursor, coldStart, primaryRead, outOfUsageAfterTool,
 }: {
   lastChunk: string | null;
   fallsThrough: boolean;
@@ -142,6 +145,7 @@ async function assertCursorRouting(t: TestContext, {
   mapToCursor?: boolean;
   coldStart?: boolean;
   primaryRead?: "unavailable" | "retry";
+  outOfUsageAfterTool?: boolean;
 }) {
   const home = await mkdtemp(join(tmpdir(), "cheapskate-mapping-"));
   const previousHome = process.env.PASEO_HOME;
@@ -191,9 +195,12 @@ async function assertCursorRouting(t: TestContext, {
   const toolPolicy = { preapproved: [{ kind: "mcp" as const, server: "test", tool: "read" }] };
   type BackendEvent = { event:
     | { type: "turn_started" | "turn_completed"; turnId: string }
+    | { type: "turn_failed"; turnId: string; error: string; code?: string }
     | { type: "timeline"; turnId: string; item:
       | { type: "assistant_message"; text: string; messageId: string }
-      | { type: "reasoning"; text: string } }
+      | { type: "reasoning"; text: string }
+      | { type: "tool_call"; callId: string; name: string; status: "completed";
+          error: null; detail: { type: "plain_text"; text: string } } }
   };
   let refreshed = !coldStart;
   let primaryReads = 0;
@@ -238,6 +245,16 @@ async function assertCursorRouting(t: TestContext, {
             sends.push({ text, attachments });
             listener({ event: { type: "turn_started", turnId: agentId } });
             const isCursor = config.provider === sourceSelection;
+            if (isCursor && outOfUsageAfterTool) {
+              listener({ event: { type: "timeline", turnId: agentId,
+                item: { type: "assistant_message", text: "Earlier answer", messageId: `${agentId}-earlier` } } });
+              listener({ event: { type: "timeline", turnId: agentId,
+                item: { type: "tool_call", callId: "synthetic-call", name: "read_fixture",
+                  status: "completed", error: null, detail: { type: "plain_text", text: "Fixture operation" } } } });
+              listener({ event: { type: "turn_failed", turnId: agentId,
+                error: "Internal error: Increase limits for faster responses You're out of usage. Switch to Auto, or increase your limit to continue.", code: "-32603" } });
+              return;
+            }
             if (isCursor) {
               listener({ event: { type: "timeline", turnId: agentId,
                 item: { type: "reasoning", text: "Upgrade your plan to continue" } } });
@@ -322,7 +339,7 @@ async function assertCursorRouting(t: TestContext, {
       assert.equal(persisted.handoff?.entries[0].text, "Keep the original requirement");
     }
     if (history === "legacy") assert.match(sends[1].text, /Keep the saved follow-up requirement/);
-    if (fallsThrough) assert.deepEqual(replies, ["Fallback answer"]);
+    if (fallsThrough) assert.deepEqual(replies, outOfUsageAfterTool ? ["Earlier answer", "Fallback answer"] : ["Fallback answer"]);
     else assert.equal(replies.at(-1), lastChunk === null ? undefined : `\n\nUpgrade your ${lastChunk}`);
   } finally {
     await connection.close();
