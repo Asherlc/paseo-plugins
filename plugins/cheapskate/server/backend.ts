@@ -157,6 +157,11 @@ export async function runBackend({
         break;
       case "turn_failed":
         meaningfulActivity();
+
+        if (isCursor && event.error === "Internal error: Increase limits for faster responses You're out of usage. Switch to Auto, or increase your limit to continue.") {
+          completion.resolve({ state: "failed", error: { message: event.error, code: "usage_limit_reached" }, toolActivity });
+          break;
+        }
         completion.resolve({ state: "failed", error: { message: event.error, code: event.code, diagnostic: event.diagnostic }, toolActivity });
         break;
       case "permission_requested": {
