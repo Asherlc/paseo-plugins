@@ -6,6 +6,8 @@ import type { ModeMappings } from "../shared/settings.ts";
 const levels = (...ids: string[]) => ids.map((id) => ({ id, label: id }));
 const openCode = (id: string) => ({ id, family: "opencode", modes: levels("build", "plan") });
 const claude = { id: "claude", family: "claude", modes: levels("default", "plan", "auto", "bypassPermissions") };
+const commandcode = { id: "commandcode", family: "commandcode", modes: levels("plan", "default", "auto-accept", "dont-ask", "bypass") };
+const codex = { id: "codex", family: "codex", modes: levels("auto", "auto-review", "full-access") };
 const control = (
   catalog: { id: string; family: string; modes: { id: string; label: string }[] },
   selection: string, options: Options = {},
@@ -27,10 +29,37 @@ test("permission modes stay exact within a provider and tighten across providers
   assert.equal(closestMode("default", claude, openCode("opencode")), "plan");
   assert.equal(closestMode("bypassPermissions", claude, openCode("opencode")), "build");
   assert.equal(closestMode("plan", claude, { id: "unknown", family: "unknown", modes: levels("plan") }), null);
-  const codex = { id: "codex", family: "codex", modes: levels("auto", "full-access") };
   assert.equal(closestMode("plan", claude, codex), null);
   assert.equal(closestMode("auto", codex, openCode("opencode")), "plan");
   assert.equal(closestMode("auto", codex, { ...claude, modes: levels("default", "acceptEdits", "auto") }), null);
+});
+
+test("commandcode permission modes map to and from claude and opencode equivalents", () => {
+  assert.equal(closestMode("plan", claude, commandcode), "plan");
+  assert.equal(closestMode("default", claude, commandcode), "default");
+  assert.equal(closestMode("acceptEdits", claude, commandcode), "auto-accept");
+  assert.equal(closestMode("bypassPermissions", claude, commandcode), "bypass");
+  assert.equal(closestMode("auto", claude, commandcode), "auto-accept");
+
+  assert.equal(closestMode("build", openCode("opencode"), commandcode), "auto-accept");
+  assert.equal(closestMode("plan", openCode("opencode"), commandcode), "plan");
+
+  assert.equal(closestMode("auto-accept", commandcode, openCode("opencode")), "build");
+  assert.equal(closestMode("plan", commandcode, openCode("opencode")), "plan");
+  assert.equal(closestMode("auto-accept", commandcode, { ...claude, modes: levels("default", "acceptEdits", "auto") }), "acceptEdits");
+  assert.equal(closestMode("auto-accept", commandcode, codex), "auto");
+  assert.equal(closestMode("default", commandcode, codex), null);
+});
+
+test("commandcode dont-ask and codex sandboxed modes need explicit mappings", () => {
+  assert.equal(closestMode("dont-ask", commandcode, claude), null);
+  assert.equal(closestMode("dont-ask", commandcode, openCode("opencode")), null);
+  assert.equal(closestMode("dont-ask", commandcode, codex), null);
+  // dont-ask is intentionally unmapped, so it must never be picked as a destination.
+  assert.equal(closestMode("auto", codex, commandcode), null);
+  assert.equal(closestMode("auto-review", codex, commandcode), null);
+  assert.equal(closestMode("full-access", codex, commandcode), "bypass");
+  assert.equal(closestMode("agent", { id: "cursor", family: "cursor", modes: levels("agent") }, commandcode), null);
 });
 
 test("object-key-like provider and mode IDs never auto-map through the prototype", () => {
@@ -57,6 +86,18 @@ test("routing rejects a fallback with compatible modes but incompatible permissi
   assert.equal(routePermissions("plan", source, claude, { permission: { bash: "deny" } }), null);
   assert.deepEqual(routePermissions("plan", claude, source, {}), {
     mode: "plan", options: { auto_accept: false, permission: "deny" },
+  });
+});
+
+test("explicit mappings can bridge codex sandboxed modes to commandcode", () => {
+  const source = control(codex, "codex/destination");
+  const destination = control(commandcode, "commandcode/destination");
+  const mappings: ModeMappings = [
+    { source: "codex/destination", sourceMode: "auto", destination: "commandcode/destination", destinationMode: "auto-accept" },
+  ];
+  assert.equal(closestMode("auto", codex, commandcode), null);
+  assert.deepEqual(resolveBackendPermissions(source, destination, "auto", {}, mappings), {
+    mode: "auto-accept", options: {},
   });
 });
 

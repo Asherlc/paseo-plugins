@@ -48,6 +48,8 @@ const permissionRanks: Record<string, Record<string, number>> = {
   claude: { plan: 0, default: 1, acceptEdits: 2, auto: 3, bypassPermissions: 4 },
   codex: { auto: 2, "auto-review": 3, "full-access": 4 },
   opencode: { plan: 0, build: 2 },
+  // dont-ask denies anything not pre-approved; it has no safe equivalent elsewhere.
+  commandcode: { plan: 0, default: 1, "auto-accept": 2, bypass: 4 },
 };
 
 export function closestMode(
@@ -66,6 +68,9 @@ export function closestMode(
     ? sourceRanks[desired] : undefined;
   if (typeof rank !== "number" || !Number.isFinite(rank)) return null;
   if (source.family === destination.family && destination.modes.some(({ id }) => id === desired)) return desired;
+  // Codex sandboxed modes have no safe automatic equivalent in Command Code (and
+  // returning "plan" would override explicit user mappings), so require a mapping.
+  if (source.family === "codex" && destination.family === "commandcode" && rank < 4) return null;
   // The Codex workspace sandbox has no writable equivalent in these other providers.
   const ceiling = source.family === "codex" && destination.family !== "codex" && rank < 4 ? 0 : rank;
   const ranks = Object.hasOwn(permissionRanks, destination.family) ? permissionRanks[destination.family] : undefined;

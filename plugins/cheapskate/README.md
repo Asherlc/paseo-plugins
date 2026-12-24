@@ -34,6 +34,8 @@ Select the backend name next to the composer to see the reason for the latest sw
 
 On failover, Cheapskate uses the nearest available thinking level and a known equivalent or stricter permission mode. It skips a backend whose policy cannot preserve the selected restrictions. The timeline shows the backend and settings selected for the attempt. After a plugin reload, opening a Cheapskate draft populates the catalog used by CLI commands that specify a mode.
 
+Command Code's Plan, Standard, Accept Edits, and Bypass modes match automatically with Claude and OpenCode. Command Code's Don't Ask, Cursor's modes, and Codex's sandboxed modes need an explicit mapping.
+
 When creating an agent, you can request a native permission mode from any eligible backend in the selected chain. For example, `build` can start on OpenCode in a Cursor-first chain. An earlier backend can run if it supports a safe mapping for that mode or you configured an explicit mapping. If the selected chain has no backend offering the requested mode, Cheapskate reports an error.
 
 ## What happens when a model fails
