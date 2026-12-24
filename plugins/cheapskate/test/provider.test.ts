@@ -112,7 +112,7 @@ test("a failed primary catalog read cannot reinterpret a shared mode ID on anoth
   assertCursorRouting(t, { lastChunk: null, fallsThrough: false, requestedMode: "build", primaryRead: "unavailable" }));
 
 test("a resumed session still handles a legacy default after its initial catalog read fails", { timeout: 5000 }, (t) =>
-  assertCursorRouting(t, { lastChunk: null, fallsThrough: false, requestedMode: "default", primaryRead: "retry" }));
+  assertCursorRouting(t, { lastChunk: null, fallsThrough: false, requestedMode: "default", primaryRead: "retry", persistence: true }));
 
 test("Cursor's plan notice falls through on the same turn using an explicit mode mapping", { timeout: 5000 }, (t) =>
   assertCursorRouting(t, { lastChunk: "plan to continue", fallsThrough: true }));
@@ -136,7 +136,7 @@ test("Cursor out-of-usage failure after tool activity falls through", { timeout:
   assertCursorRouting(t, { lastChunk: null, fallsThrough: true, outOfUsageAfterTool: true }));
 
 async function assertCursorRouting(t: TestContext, {
-  lastChunk, fallsThrough, history, requestedMode, mapToCursor, coldStart, primaryRead, outOfUsageAfterTool,
+  lastChunk, fallsThrough, history, requestedMode, mapToCursor, coldStart, primaryRead, outOfUsageAfterTool, persistence,
 }: {
   lastChunk: string | null;
   fallsThrough: boolean;
@@ -146,6 +146,7 @@ async function assertCursorRouting(t: TestContext, {
   coldStart?: boolean;
   primaryRead?: "unavailable" | "retry";
   outOfUsageAfterTool?: boolean;
+  persistence?: boolean;
 }) {
   const home = await mkdtemp(join(tmpdir(), "cheapskate-mapping-"));
   const previousHome = process.env.PASEO_HOME;
@@ -292,6 +293,7 @@ async function assertCursorRouting(t: TestContext, {
   try {
     await connection.send({
       type: "session.open", requestId: "open", sessionId: "session", history: "skip",
+      ...(persistence ? { persistence: { version: 1, data: "owner-mapping" } } : {}),
       config: {
         cwd: home, env: { [ownerEnvKey]: "owner-mapping" }, mcpServers: {}, model: "cheapskate",
         mode: requestedMode ?? "agent", persist: true, settings: {},
@@ -486,6 +488,185 @@ test("a turn recovers from a timed-out workspace OpenCode catalog", async (t) =>
         }
       }
     });
+  }
+});
+
+async function switchedInHarness(t: TestContext, options: {
+  name: string;
+  checkpoint: Record<string, unknown>;
+  persistence?: boolean;
+}) {
+  const home = await mkdtemp(join(tmpdir(), "cheapskate-switchin-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(async () => {
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  });
+
+  const ownerId = options.name;
+  const checkpoint = createCheckpoint(ownerId);
+  await checkpoint.write({ items: [], ...options.checkpoint });
+
+  const archived: string[] = [];
+  const launches: { provider: string; modeId: string }[] = [];
+  const created = new Map<string, unknown>();
+  const owner = {
+    agent: { workspaceId: "workspace", metadata: {} },
+    refresh: async () => owner,
+    setMetadata: async () => {},
+    timeline: { append: async () => {} },
+  };
+  type BackendEvent = { event: { type: "turn_started" | "turn_completed"; turnId: string } };
+  const makeWorker = (agentId: string, modeId: string) => {
+    let listener: (value: BackendEvent) => void;
+    const agent = {
+      id: agentId, runtimeInfo: { modeId }, controls: [],
+      refresh: async () => agent,
+      archive: async () => { archived.push(agentId); },
+      timeline: { subscribe: (cb: typeof listener) => { listener = cb; return Object.assign(() => {}, { ready: Promise.resolve() }); } },
+      send: async () => {
+        listener({ event: { type: "turn_started", turnId: agentId } });
+        listener({ event: { type: "turn_completed", turnId: agentId } });
+      },
+    };
+    created.set(agentId, agent);
+    return agent;
+  };
+  const existingWorker = (options.checkpoint.worker as { id?: string; config?: { mode?: string } } | undefined);
+  if (existingWorker?.id) makeWorker(existingWorker.id, existingWorker.config?.mode ?? "agent");
+  const paseo = {
+    agents: { ref: (id: string) => {
+      if (id === ownerId) return owner;
+      return created.get(id) ?? {
+        refresh: async () => ({ agent: { archivedAt: undefined } }),
+        archivedAt: undefined,
+        archive: async () => { archived.push(id); },
+      };
+    } },
+    config: { get: async () => ({ config: { providers: { cursor: { extends: "acp" } } } }) },
+    providers: {
+      listModels: async (provider: string) => ({ models: [{ id: provider === "cursor" ? "default" : "gpt-6-luna", label: provider }] }),
+      listModes: async (provider: string) => ({
+        modes: provider === "cursor"
+          ? [{ id: "agent", label: "Agent" }]
+          : [{ id: "auto", label: "Auto" }, { id: "auto-review", label: "Review" }, { id: "full-access", label: "Full Access" }],
+      }),
+      listControls: async () => ({ options: {} }),
+      snapshot: async () => ({ entries: [{ provider: "cursor", defaultModeId: "agent" }] }),
+    },
+    workspaces: { ref: () => ({
+      agents: { create: async ({ agentId, config }: { agentId: string; config: { provider: string; modeId: string } }) => {
+        launches.push({ provider: config.provider, modeId: config.modeId });
+        return makeWorker(agentId, config.modeId);
+      } },
+    }) },
+  } as unknown as PaseoApi;
+
+  const provider = createProvider({
+    getPaseo: () => paseo,
+    getPresets: async () => [{
+      id: "cheapskate", name: "Cheapskate",
+      ...chainSettings.parse({ chain: "cursor/default\ncodex/gpt-6-luna" }),
+    }],
+  });
+  const connection = await provider.connect({ versions: [PROVIDER_PROTOCOL_VERSION], capabilities: [] });
+  const events: ProviderEvent[] = [];
+  let pending = Promise.withResolvers<Extract<ProviderEvent, { type: "session.turn" }>>();
+  connection.onEvent((event) => {
+    events.push(event);
+    if (event.type === "session.turn" && event.state !== "started") {
+      pending.resolve(event);
+      pending = Promise.withResolvers();
+    }
+  });
+  await connection.send({
+    type: "session.open", requestId: "open", sessionId: "session", history: "skip",
+    ...(options.persistence ? { persistence: { version: 1, data: ownerId } } : {}),
+    config: {
+      cwd: home, env: { [ownerEnvKey]: ownerId }, mcpServers: {}, model: "cheapskate",
+      mode: "agent", persist: true, settings: {}, providerOptions: {},
+    },
+  });
+  const prompt = async (id: string) => {
+    await connection.send({
+      type: "session.prompt", sessionId: "session",
+      prompt: { clientMessageId: id, delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "Hello" }] } },
+    });
+    return pending.promise;
+  };
+  return { connection, events, launches, archived, prompt };
+}
+
+test("a switched-in session ignores a stale backend permission source", { timeout: 5000 }, async (t) => {
+  const h = await switchedInHarness(t, { name: "owner-switchin", checkpoint: { lastSelection: "codex/gpt-6-luna" } });
+  try {
+    const config = h.events.find((event) => event.type === "session.config")?.config;
+    assert.ok(config?.modes?.some((mode) => mode.id === "agent"), "switched-in open should expose Cursor modes");
+    assert.deepEqual((await createCheckpoint("owner-switchin").read()).lastSelection, undefined,
+      "switch-in should clear stale routing state so a later resume does not restore the old source");
+    const outcome = await h.prompt("message-1");
+    assert.equal(outcome.state, "completed", outcome.error?.message);
+    assert.deepEqual(h.launches, [{ provider: "cursor/default", modeId: "agent" }]);
+    const outcome2 = await h.prompt("message-2");
+    assert.equal(outcome2.state, "completed", outcome2.error?.message);
+    assert.deepEqual(h.launches, [{ provider: "cursor/default", modeId: "agent" }], "second turn should reuse the same worker");
+  } finally {
+    await h.connection.close();
+  }
+});
+
+test("a switched-in session replaces a saved worker even when it matches", { timeout: 5000 }, async (t) => {
+  const h = await switchedInHarness(t, {
+    name: "owner-switchin-match",
+    checkpoint: {
+      lastSelection: "cursor/default",
+      worker: { id: "old-worker", selection: "cursor/default", inFlight: false, config: { mode: "agent", options: {} } },
+    },
+  });
+  try {
+    const outcome = await h.prompt("message");
+    assert.equal(outcome.state, "completed", outcome.error?.message);
+    assert.deepEqual(h.archived, ["old-worker"]);
+    assert.deepEqual(h.launches, [{ provider: "cursor/default", modeId: "agent" }]);
+  } finally {
+    await h.connection.close();
+  }
+});
+
+test("a switched-in session archives a saved idle worker from the previous provider", { timeout: 5000 }, async (t) => {
+  const h = await switchedInHarness(t, {
+    name: "owner-switchin-worker",
+    checkpoint: {
+      lastSelection: "codex/gpt-6-luna",
+      worker: { id: "old-worker", selection: "codex/gpt-6-luna", inFlight: false, config: { mode: "auto", options: {} } },
+    },
+  });
+  try {
+    const outcome = await h.prompt("message");
+    assert.equal(outcome.state, "completed", outcome.error?.message);
+    assert.deepEqual(h.launches.map((l) => l.provider), ["cursor/default"]);
+    assert.deepEqual(h.archived, ["old-worker"]);
+  } finally {
+    await h.connection.close();
+  }
+});
+
+test("a resumed session with persistence keeps the saved permission source behavior", { timeout: 5000 }, async (t) => {
+  const h = await switchedInHarness(t, {
+    name: "owner-resume-persist",
+    checkpoint: { lastSelection: "codex/gpt-6-luna" },
+    persistence: true,
+  });
+  try {
+    const outcome = await h.prompt("message");
+    assert.equal(outcome.state, "failed");
+    assert.match(outcome.error?.message ?? "", /No available backend in this chain offers permission mode agent/);
+    assert.deepEqual(h.launches, []);
+  } finally {
+    await h.connection.close();
   }
 });
 

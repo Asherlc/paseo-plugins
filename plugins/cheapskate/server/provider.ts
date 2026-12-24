@@ -236,7 +236,8 @@ export function createProvider(dependencies: Dependencies): ProviderRegistration
                 const session = owner ? new Session(input.sessionId, owner, input.config, dependencies, emit) : undefined;
                 const preview = session ? undefined : await profileConfig(input.config, dependencies);
                 if (session) {
-                  await session.restore();
+                  // Only a new chat or a provider switch opens without persistence. After a switch, the old worker has missed messages and its backend must not decide the permission modes.
+                  await session.restore(!input.persistence);
                   sessions.set(input.sessionId, session);
                 }
                 emit({
@@ -359,8 +360,13 @@ class Session {
     };
   }
 
-  async restore() {
+  async restore(startFresh = false) {
     this.state = await this.checkpoint.read();
+    if (startFresh && (this.state.lastSelection || this.state.worker)) {
+      this.state.lastSelection = undefined;
+      if (this.state.worker) await this.archiveWorker(this.requirePaseo());
+      await this.save();
+    }
     const paseo = this.dependencies.getPaseo();
     const presets = await this.dependencies.getPresets().catch(() => []);
     this.models = presets.length ? presets.map(presetModel) : [baseModel];
