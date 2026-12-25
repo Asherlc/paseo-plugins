@@ -10,6 +10,17 @@ test("quota and rate limits advance the chain", () => {
   assert.equal(classifyFailure({ message: "You’ve hit your limit · resets 3pm" }, false, true), "limit");
 });
 
+test("Command Code daily quota errors advance the chain", () => {
+  const message = "POST /v1/generate → 429 error: You've used all 1000 free Glyph Cluster requests for today. Your quota resets at 2026-12-26T00:00:00.000Z. Run /model or -m to pick another model.\nhttps://commandcode.ai/models";
+  const failure = { message, code: "-32603", diagnostic: message + ' | code=-32603 | data={"status":429,"kind":"usage_limit","window":"daily","resetsAt":"2026-12-26T00:00:00.000Z"}' };
+  assert.equal(classifyFailure(failure, false, true), "limit");
+  assert.equal(classifyFailure({ message }, false, true), "limit");
+  assert.equal(classifyFailure({ message: "Provider returned error", code: "-32603", diagnostic: 'data={"status":429}' }, false, true), "limit");
+  assert.equal(classifyFailure({ message: "Script failed at line 429", code: "-32603" }, false, true), "failed");
+  assert.equal(classifyFailure(failure, false, false), "terminal");
+  assert.equal(providerResetAt(failure, Date.parse("2026-12-25T22:40:54Z")), Date.parse("2026-12-26T00:00:00.000Z"));
+});
+
 test("provider failures advance by default while overload remains opt-in", () => {
   assert.equal(classifyFailure({ message: "Provider returned error", code: "provider_error" }, false, true), "failed");
   assert.equal(classifyFailure({ message: "HTTP 403 synthetic harness restriction", code: "provider_error" }, false, true), "failed");
