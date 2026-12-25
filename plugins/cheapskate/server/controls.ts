@@ -22,6 +22,15 @@ export type BackendControls = ModeCatalog & {
   options: Options;
 };
 
+export class UnlistedModelError extends Error {
+  readonly modes: readonly ProviderMode[];
+  constructor(selection: string, modes: readonly ProviderMode[]) {
+    super(`Paseo did not list the configured model ${selection}.`);
+    this.name = "UnlistedModelError";
+    this.modes = modes;
+  }
+}
+
 const thinkingRanks: Record<string, number> = {
   none: 0, off: 0, minimal: 1, low: 2, medium: 3, standard: 3,
   high: 4, extended: 4, xhigh: 5, max: 6, ultra: 7,
@@ -170,7 +179,7 @@ export async function readControls(
     throw new Error(modelError || modeError || controls.error || "Unable to read backend controls.");
   }
   const model = models?.find((candidate) => candidate.id === modelId || candidate.aliases?.includes(modelId));
-  if (!model) throw new Error(`Paseo did not list the configured model ${selection}.`);
+  if (!model) throw new UnlistedModelError(selection, modes ?? []);
   const provider = snapshot.entries.find(({ provider }) => provider === id);
   const family = typeof config.providers?.[id]?.extends === "string" ? config.providers[id].extends : id;
   const values: Options = { ...controls.options as Options, ...options };

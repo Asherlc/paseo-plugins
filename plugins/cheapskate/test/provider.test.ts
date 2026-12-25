@@ -111,6 +111,12 @@ test("a new session rejects an explicit mode absent from its chain", { timeout: 
 test("a failed primary catalog read cannot reinterpret a shared mode ID on another provider", { timeout: 5000 }, (t) =>
   assertCursorRouting(t, { lastChunk: null, fallsThrough: false, requestedMode: "build", primaryRead: "unavailable" }));
 
+test("a retired model whose provider lacks the requested mode does not stop the search", { timeout: 5000 }, (t) =>
+  assertCursorRouting(t, { lastChunk: null, fallsThrough: false, requestedMode: "build", retiredModes: ["y"] }));
+
+test("a retired model whose provider offers the requested mode cannot be reinterpreted on another provider", { timeout: 5000 }, (t) =>
+  assertCursorRouting(t, { lastChunk: null, fallsThrough: false, requestedMode: "build", retiredModes: ["build"] }));
+
 test("a resumed session still handles a legacy default after its initial catalog read fails", { timeout: 5000 }, (t) =>
   assertCursorRouting(t, { lastChunk: null, fallsThrough: false, requestedMode: "default", primaryRead: "retry", persistence: true }));
 
@@ -136,7 +142,7 @@ test("Cursor out-of-usage failure after tool activity falls through", { timeout:
   assertCursorRouting(t, { lastChunk: null, fallsThrough: true, outOfUsageAfterTool: true }));
 
 async function assertCursorRouting(t: TestContext, {
-  lastChunk, fallsThrough, history, requestedMode, mapToCursor, coldStart, primaryRead, outOfUsageAfterTool, persistence,
+  lastChunk, fallsThrough, history, requestedMode, mapToCursor, coldStart, primaryRead, outOfUsageAfterTool, persistence, retiredModes,
 }: {
   lastChunk: string | null;
   fallsThrough: boolean;
@@ -147,6 +153,7 @@ async function assertCursorRouting(t: TestContext, {
   primaryRead?: "unavailable" | "retry";
   outOfUsageAfterTool?: boolean;
   persistence?: boolean;
+  retiredModes?: string[];
 }) {
   const home = await mkdtemp(join(tmpdir(), "cheapskate-mapping-"));
   const previousHome = process.env.PASEO_HOME;
@@ -171,7 +178,7 @@ async function assertCursorRouting(t: TestContext, {
   const destSelection = requestedMode === "build" ? "opencode/dest-model" : "other_provider/dest-model";
   const models: Record<string, { id: string; label: string; modes: string[] }> = {
     cursor: { id: "default", label: "Auto", modes: primaryRead === "unavailable" ? ["agent", "build"] : ["agent"] },
-    other_provider: { id: "dest-model", label: "Dest", modes: ["y"] },
+    other_provider: { id: "dest-model", label: "Dest", modes: retiredModes ?? ["y"] },
     opencode: { id: "dest-model", label: "Dest", modes: ["build"] },
   };
   const receipts: Receipt[] = [];
@@ -276,7 +283,7 @@ async function assertCursorRouting(t: TestContext, {
     getPresets: async () => [{
       id: "cheapskate", name: "Cheapskate",
       ...chainSettings.parse({
-        chain: `${sourceSelection}\n${destSelection}`,
+        chain: [sourceSelection, ...(retiredModes ? ["other_provider/retired-model"] : []), destSelection].join("\n"),
         mappings: mapToCursor
           ? [{ source: destSelection, sourceMode: "build", destination: sourceSelection, destinationMode: "agent" }]
           : [{ source: sourceSelection, sourceMode: "agent", destination: destSelection, destinationMode: "y" }],
@@ -317,12 +324,19 @@ async function assertCursorRouting(t: TestContext, {
       assert.deepEqual(launches, []);
       return;
     }
+    if (retiredModes?.includes("build")) {
+      assert.equal(outcome.state, "failed");
+      assert.match(outcome.error?.message ?? "", /did not list the configured model other_provider\/retired-model/);
+      assert.deepEqual(launches, []);
+      return;
+    }
     assert.equal(outcome.state, "completed", outcome.error?.message);
     if (requestedMode === "build" && !mapToCursor) {
       assert.deepEqual(launches, [
         { provider: destSelection, modeId: "build", options: { permission: "ask", auto_accept: true }, toolPolicy },
       ]);
-      assert.deepEqual(receipts[0]?.steps.map(({ result }) => result), ["permissions", "answered"]);
+      assert.deepEqual(receipts[0]?.steps.map(({ result }) => result),
+        ["permissions", ...(retiredModes ? ["unavailable"] : []), "answered"]);
       return;
     }
     assert.deepEqual(launches, [
