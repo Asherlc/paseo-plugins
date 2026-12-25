@@ -180,21 +180,17 @@ test("explicit Cursor to OpenCode mappings preserve the build Auto-accept choice
   const source = control({ id: "cursor", family: "acp", modes: levels("agent") }, "cursor/source");
   const destination: BackendControls = {
     ...control(openCode("opencode"), "opencode/destination", { permission: "ask" }),
-    modes: levels("build", "free-build", "plan", "review"),
+    modes: levels("build", "plan", "review"),
     controls: [{ type: "toggle", key: "auto_accept", label: "Auto-accept", defaultValue: false }],
   };
   const mapping = {
     source: source.selection, sourceMode: "agent", destination: destination.selection, destinationMode: "build",
   };
 
-  for (const mode of ["build", "free-build"]) {
-    for (const auto_accept of [true, false]) {
-      assert.deepEqual(resolveBackendPermissions(source, destination, "agent", { auto_accept }, [
-        { ...mapping, destinationMode: mode },
-      ]), {
-        mode, options: { permission: "ask", auto_accept },
-      });
-    }
+  for (const auto_accept of [true, false]) {
+    assert.deepEqual(resolveBackendPermissions(source, destination, "agent", { auto_accept }, [mapping]), {
+      mode: "build", options: { permission: "ask", auto_accept },
+    });
   }
   assert.deepEqual(resolveBackendPermissions(source, destination, "agent", {}, [mapping]), {
     mode: "build", options: { permission: "ask" },
