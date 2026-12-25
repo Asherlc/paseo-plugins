@@ -450,7 +450,7 @@ class Session {
       if (providerOptions && Object.keys(providerOptions).length > 0 && settings && Object.keys(settings).length > 0) {
         throw new Error("Wait for the active Cheapskate operation to finish.");
       }
-      const options = changes.providerOptions ?? changes.settings ?? {};
+      const options = { ...providerOptions, ...settings };
       const keys = Object.keys(options);
       const isAutoAcceptOnly = changes.mode === undefined && changes.model === undefined
         && changes.thinkingOption === undefined

@@ -340,6 +340,9 @@ test("mid-turn auto_accept toggle applies to the running backend and carries int
     assert.equal(nativeOptions.auto_accept, false);
     assert.equal(events.findLast((e) => e.type === "session.config")?.config.providerOptions?.auto_accept, false);
 
+    await configure("mixed-settings", { mode: "plan", providerOptions: {}, settings: { permission: "deny" } });
+    assert.deepEqual(events.find((e) => e.type === "request.failed" && e.requestId === "mixed-settings"),
+      { type: "request.failed", requestId: "mixed-settings", error: { message: "Wait for the active Cheapskate operation to finish." } });
     await configure("mixed", { mode: "plan", providerOptions: { auto_accept: true } });
     assert.deepEqual(events.find((e) => e.type === "request.failed" && e.requestId === "mixed"),
       { type: "request.failed", requestId: "mixed", error: { message: "Wait for the active Cheapskate operation to finish." } });
