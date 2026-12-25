@@ -89,6 +89,21 @@ test("routing rejects a fallback with compatible modes but incompatible permissi
   });
 });
 
+test("unrestricted source modes keep auto-accept when falling back to OpenCode build", () => {
+  const destination = openCode("opencode");
+  for (const [source, mode] of [[codex, "full-access"], [claude, "bypassPermissions"], [commandcode, "bypass"]] as const) {
+    assert.deepEqual(routePermissions(mode, source, destination, {}), {
+      mode: "build", options: { auto_accept: true, permission: "ask" },
+    });
+  }
+  assert.deepEqual(routePermissions("bypassPermissions", claude, destination, { auto_accept: false }), {
+    mode: "build", options: { auto_accept: false, permission: "ask" },
+  });
+  for (const [source, mode] of [[claude, "default"], [claude, "acceptEdits"], [codex, "auto"], [commandcode, "auto-accept"]] as const) {
+    assert.notEqual(routePermissions(mode, source, destination, {})?.options.auto_accept, true);
+  }
+});
+
 test("explicit mappings can bridge codex sandboxed modes to commandcode", () => {
   const source = control(codex, "codex/destination");
   const destination = control(commandcode, "commandcode/destination");
