@@ -20,7 +20,7 @@ import { billingDecision, defaultModel, eligibleBackends, parseChain, primarySel
 import { activeRoute, activeRouteKey, handledPrimaryKey, primaryRequestKey, quotaResetsKey, type RouteChange } from "../shared/route-status.ts";
 import { receiptKind, receiptSchema, type Receipt, type RouteStep } from "../shared/receipt.ts";
 import { parseMessage, runBackend, type Message, type PaseoApi } from "./backend.ts";
-import { createCheckpoint, type Checkpoint, type HeldPrompt } from "./checkpoint.ts";
+import { createCheckpoint, type Checkpoint, type WorkerState } from "./checkpoint.ts";
 import { closestThinking, isOpenCodeBuildMode, readControls, resolveBackendPermissions, UnlistedModelError, type BackendControls, type Options } from "./controls.ts";
 import type { UsageStore } from "./usage.ts";
 import { prepareHandoff, rememberHandoff } from "./handoff.ts";
@@ -141,14 +141,34 @@ type Dependencies = {
   getPresets(): Promise<Preset[]>;
   getPaseo(): PaseoApi | undefined;
   setBackendMode?(agentId: string, mode: string): Promise<void>;
+  stopBackendAgent?(agentId: string): Promise<void>;
+  setBackendThinking?(agentId: string, thinking: string): Promise<void>;
   usage?: UsageStore;
 };
 
+async function runPaseoCli(command: string, ...args: string[]) {
+  const home = process.env.PASEO_HOME;
+  const commandArgs = [command, ...(home ? ["--home", home] : []), ...args];
+  await execCommand(process.env.PASEO_CLI || "paseo", ["agent", ...commandArgs], { timeout: 10_000 });
+}
+
 async function setBackendMode(agentId: string, mode: string) {
   // The plugin SDK can read the backend agent, but mode changes use the Paseo CLI.
-  const home = process.env.PASEO_HOME;
-  const args = ["agent", "mode", ...(home ? ["--home", home] : []), agentId, "--", mode];
-  await execCommand(process.env.PASEO_CLI || "paseo", args, { timeout: 10_000 });
+  await runPaseoCli("mode", agentId, "--", mode);
+}
+
+async function stopBackendAgent(agentId: string) {
+  await runPaseoCli("stop", agentId);
+}
+
+async function setBackendThinking(agentId: string, thinking: string) {
+  await runPaseoCli("update", "--thinking", thinking, agentId);
+}
+
+async function canKeepWorker(agent: ReturnType<PaseoApi["agents"]["ref"]>) {
+  const refreshed = await agent.refresh().catch(() => null);
+  if (!refreshed || agent.archivedAt || agent.status !== "idle") return null;
+  return agent;
 }
 
 async function readPermissionSource(
@@ -327,7 +347,8 @@ export function createProvider(dependencies: Dependencies): ProviderRegistration
   };
 }
 
-type TurnPrompt = { clientMessageId: string; message: Message; delivered: boolean };
+// Only steered prompts are held after Stop. The message that opened the turn is not sent again.
+type TurnPrompt = { clientMessageId: string; message: Message; delivered: boolean; steered: boolean };
 
 type Turn = {
   id: string;
@@ -449,7 +470,7 @@ class Session {
       if (providerOptions && Object.keys(providerOptions).length > 0 && settings && Object.keys(settings).length > 0) {
         throw new Error("Wait for the active Cheapskate operation to finish.");
       }
-      const options = changes.providerOptions ?? changes.settings ?? {};
+      const options = { ...providerOptions, ...settings };
       const keys = Object.keys(options);
       const isAutoAcceptOnly = changes.mode === undefined && changes.model === undefined
         && changes.thinkingOption === undefined
@@ -633,7 +654,7 @@ class Session {
         throw new Error("Cheapskate can only steer a message while a turn is running.");
       }
       this.record({ type: "user_message", id: `user:${turn.id}:steer:${prompt.clientMessageId}`, text: message.text, clientMessageId: prompt.clientMessageId });
-      const queued: TurnPrompt = { clientMessageId: prompt.clientMessageId, message, delivered: false };
+      const queued: TurnPrompt = { clientMessageId: prompt.clientMessageId, message, delivered: false, steered: true };
       turn.prompts.push(queued);
       this.emit({
         type: "session.prompt_result", sessionId: this.id, clientMessageId: prompt.clientMessageId,
@@ -648,8 +669,8 @@ class Session {
     const stop = new AbortController();
     const held = this.state.held ?? [];
     this.state.held = undefined;
-    const prompts = [...held.map(({ clientMessageId, message }) => ({ clientMessageId, message, delivered: false })),
-      { clientMessageId: prompt.clientMessageId, message, delivered: false }];
+    const prompts = [...held.map(({ clientMessageId, message }) => ({ clientMessageId, message, delivered: false, steered: true })),
+      { clientMessageId: prompt.clientMessageId, message, delivered: false, steered: false }];
     this.record({ type: "user_message", id: `user:${turnId}`, text: message.text, clientMessageId: prompt.clientMessageId });
     this.emit({
       type: "session.prompt_result", sessionId: this.id, clientMessageId: prompt.clientMessageId,
@@ -682,7 +703,7 @@ class Session {
   private async finish(turn: Turn, state: "completed" | "canceled" | "failed", error?: ProviderError) {
     if (error) this.record({ type: "error", id: `error:${turn.id}`, message: error.message });
     if (state !== "completed") {
-      const held = turn.prompts.filter((prompt) => !prompt.delivered).map(({ clientMessageId, message }) => ({ clientMessageId, message }));
+      const held = turn.prompts.filter((prompt) => !prompt.delivered && prompt.steered).map(({ clientMessageId, message }) => ({ clientMessageId, message }));
       if (held.length) this.state.held = [...held, ...(this.state.held ?? [])];
     }
     try {
@@ -775,6 +796,64 @@ class Session {
     await archiveBackend(paseo, this.state.worker.id);
     this.state.worker = undefined;
     await this.save();
+  }
+
+  private async stopWorker(paseo: PaseoApi, worker: WorkerState) {
+    const agent = paseo.agents.ref(worker.id);
+    try {
+      await (this.dependencies.stopBackendAgent ?? stopBackendAgent)(worker.id);
+    } catch {
+      return null;
+    }
+    return canKeepWorker(agent);
+  }
+
+  private async tryUpdateWorkerInPlace(
+    paseo: PaseoApi,
+    worker: WorkerState,
+    requested: Selection,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const current = worker.config;
+    if (!current) return false;
+    const changedMode = requested.mode !== current.mode;
+    const changedThinking = requested.thinking !== current.thinking;
+    const optionKeys = new Set([...Object.keys(current.options), ...Object.keys(requested.options)]);
+    const changedOptionKeys = [...optionKeys].filter((key) => !isDeepStrictEqual(current.options[key], requested.options[key]));
+    if (!changedMode && !changedThinking && changedOptionKeys.length === 0) return true;
+    if (changedMode && (requested.mode === undefined || current.mode === undefined)) return false;
+    if (changedThinking && (requested.thinking === undefined || current.thinking === undefined)) return false;
+    for (const key of changedOptionKeys) {
+      if (key in current.options && !(key in requested.options)) return false;
+    }
+    if (signal.aborted) return false;
+
+    const agent = paseo.agents.ref(worker.id);
+    try {
+      if (changedOptionKeys.length) {
+        const patch = Object.fromEntries(changedOptionKeys.map((key) => [key, requested.options[key]]));
+        await agent.setOptions(patch);
+      }
+      if (changedMode && requested.mode) await (this.dependencies.setBackendMode ?? setBackendMode)(worker.id, requested.mode);
+      if (changedThinking && requested.thinking) {
+        await (this.dependencies.setBackendThinking ?? setBackendThinking)(worker.id, requested.thinking);
+      }
+      const kept = await canKeepWorker(agent);
+      if (!kept) return false;
+      if (signal.aborted) return false;
+      if (changedMode && agent.runtimeInfo?.modeId != null && agent.runtimeInfo.modeId !== requested.mode) return false;
+      if (changedThinking && agent.runtimeInfo?.thinkingOptionId != null && agent.runtimeInfo.thinkingOptionId !== requested.thinking) return false;
+      if (changedOptionKeys.length && agent.options) {
+        const reported = agent.options as Options;
+        for (const key of changedOptionKeys) {
+          if (key in reported && !isDeepStrictEqual(reported[key], requested.options[key])) return false;
+        }
+      }
+    } catch {
+      return false;
+    }
+    worker.config = requested;
+    return true;
   }
 
   private recordUsage(backend: BackendControls, usage?: ProviderUsage) {
@@ -940,9 +1019,11 @@ class Session {
         ...(thinking ? { thinking } : {}),
         options,
       };
-      if (this.state.worker && (this.state.worker.selection !== selection
-        || !isDeepStrictEqual(this.state.worker.config, requested))) {
+      if (this.state.worker && this.state.worker.selection !== selection) {
         await this.archiveWorker(paseo);
+      } else if (this.state.worker && !isDeepStrictEqual(this.state.worker.config, requested)) {
+        const updated = await this.tryUpdateWorkerInPlace(paseo, this.state.worker, requested, signal);
+        if (!updated) await this.archiveWorker(paseo);
       }
       if (signal.aborted) return "canceled";
       const existing = this.state.worker;
@@ -1073,7 +1154,7 @@ class Session {
         };
         if (!signal.aborted) turn.activeBackend = active;
         if (!signal.aborted) for (const entry of batch) entry.delivered = true;
-        const outcome = signal.aborted ? { state: "canceled" as const } : await runBackend({
+        const outcome = signal.aborted ? { state: "canceled" as const, meaningful: false } : await runBackend({
           agent, isCursor: backend.id === "cursor" || backend.family === "cursor",
           sessionId: this.id, turnId: turn.id, attemptId, message: prompt, signal,
           timeoutMs: backend.family === "codex" && backend.modelId === "gpt-6-luna" ? 180_000 : 60_000,
@@ -1089,6 +1170,15 @@ class Session {
           // Let any admitted change settle before refreshing or routing to another worker.
           await active.pendingChange?.catch(() => {});
         });
+        if (outcome.state === "canceled" && outcome.meaningful) {
+          const kept = await this.stopWorker(paseo, worker);
+          if (kept) {
+            worker.inFlight = false;
+            worker.lastUsage = kept.lastUsage ?? null;
+            step(turn, backend.label, "canceled");
+            return "canceled";
+          }
+        }
         if (outcome.state === "completed") {
           if (outcome.usage) this.recordUsage(backend, outcome.usage);
           const updated = signal.aborted ? null : await agent.refresh().catch(() => null);
@@ -1120,6 +1210,13 @@ class Session {
             turn.receipt.answer = backend.label.slice(0, 240);
             turn.receipt.usage = outcome.usage ?? snapshotUsage;
             return "completed";
+          }
+          const kept = await this.stopWorker(paseo, worker);
+          if (kept) {
+            worker.inFlight = false;
+            worker.lastUsage = kept.lastUsage ?? null;
+            step(turn, backend.label, "canceled");
+            return "canceled";
           }
         }
         failure = outcome.state === "failed" ? outcome.error : { message: "Backend canceled the turn.", code: "canceled" };

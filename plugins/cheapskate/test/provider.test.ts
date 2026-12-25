@@ -1168,6 +1168,487 @@ test("usage tallies explicit turns, misses stale snapshots, and survives a cance
   }
 });
 
+async function setupKeepSessionHarness(t: TestContext, options: {
+  name: string;
+  mode?: string;
+  thinking?: string;
+  options?: Record<string, unknown>;
+  controls?: {
+    options?: Record<string, unknown>;
+    controls?: unknown[];
+    thinkingOptions?: { id: string; label: string }[];
+    defaultThinking?: string;
+    modes?: { id: string; label: string }[];
+    defaultMode?: string;
+  };
+  runtime?: {
+    modeId?: string | null;
+    thinkingOptionId?: string | null;
+    status?: string | null;
+    archived?: boolean;
+    lastUsage?: { inputTokens: number; cachedInputTokens: number; outputTokens: number } | null;
+  };
+  stopBackendAgent?: (id: string) => Promise<void> | void;
+  setBackendMode?: (id: string, mode: string) => Promise<void> | void;
+  setBackendThinking?: (id: string, thinking: string) => Promise<void> | void;
+  send?: (ctx: { worker: any; turnId: string; sendCount: number; text: string; emit: (event: any) => void }) => Promise<void> | void;
+  usageStore?: ReturnType<typeof createUsageStore>;
+  presets?: any[];
+}) {
+  const home = await mkdtemp(join(tmpdir(), `cheapskate-${options.name}-`));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(async () => {
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  });
+
+  const ownerId = `owner-${options.name}`;
+  const archived: string[] = [];
+  const stopCalls: string[] = [];
+  const launches: string[] = [];
+  const sends: string[] = [];
+  const modeCalls: Array<{ id: string; mode: string }> = [];
+  const thinkingCalls: Array<{ id: string; thinking: string }> = [];
+  const optionCalls: Array<{ id: string; patch: Record<string, unknown> }> = [];
+  const owner = {
+    agent: { workspaceId: "workspace", metadata: {} },
+    refresh: async () => owner,
+    setMetadata: async () => {},
+    timeline: { append: async () => {}, refetch: async () => ({ epoch: "e", hasOlder: false, entries: [
+      { seqStart: 1, item: { type: "user_message", text: "first", clientMessageId: "msg1" } },
+    ] }) },
+  };
+  type BackendEvent = { event: { type: string; turnId?: string; item?: unknown; usage?: { inputTokens: number; cachedInputTokens: number; outputTokens: number } } };
+  let listener: (value: BackendEvent) => void = () => {};
+  let sendCount = 0;
+  const sendWaiters: Array<() => void> = [];
+  const waitForSend = async (count = 1) => {
+    while (sendCount < count) await new Promise<void>((resolve) => sendWaiters.push(resolve));
+  };
+  const makeWorker = (id: string, config?: { modeId?: string; thinkingOptionId?: string | null; options?: Record<string, unknown> }) => {
+    const thinkingOverride = options.runtime && "thinkingOptionId" in options.runtime ? options.runtime.thinkingOptionId : undefined;
+    const modeOverride = options.runtime && "modeId" in options.runtime ? options.runtime.modeId : undefined;
+    const worker: any = {
+      id,
+      status: options.runtime?.status ?? "idle",
+      archivedAt: options.runtime?.archived ? "x" : undefined,
+      runtimeInfo: {
+        // config (what the provider asked for) wins over a mode override so a freshly
+        // created worker reports the mode it was created with.
+        modeId: config?.modeId ?? (modeOverride === undefined ? "build" : modeOverride),
+        // An explicit null override means "provider does not report thinking" and must stick.
+        thinkingOptionId: thinkingOverride === null
+          ? null
+          : (config && "thinkingOptionId" in config ? config.thinkingOptionId : (thinkingOverride === undefined ? (options.thinking ?? "low") : thinkingOverride)),
+      },
+      options: { ...(config?.options ?? options.options ?? { auto_accept: false }) },
+      lastUsage: options.runtime?.lastUsage === undefined ? null : options.runtime.lastUsage,
+      refresh: async () => ({ agent: worker, project: null }),
+      archive: async () => { archived.push(worker.id); },
+      timeline: { subscribe: (cb: typeof listener) => { listener = cb; return Object.assign(() => {}, { ready: Promise.resolve() }); } },
+      send: async (text: string) => {
+        sendCount++; sends.push(text);
+        const waiters = sendWaiters.splice(0);
+        for (const resolve of waiters) resolve();
+        const turnId = `t${sendCount}`;
+        if (options.send) return options.send({ worker, turnId, sendCount, text, emit: (event) => listener({ event }) });
+        listener({ event: { type: "turn_started", turnId } });
+        listener({ event: { type: "timeline", turnId, item: { type: "assistant_message", text: "ok", messageId: "m" + sendCount } } });
+        listener({ event: { type: "turn_completed", turnId } });
+        return;
+      },
+      setOptions: async (patch: Record<string, unknown>) => { optionCalls.push({ id: worker.id, patch }); Object.assign(worker.options, patch); },
+    };
+    return worker;
+  };
+  const workers = new Map<string, any>();
+  const controls = options.controls ?? {};
+  const paseo = {
+    agents: { ref: (id: string) => id === ownerId ? owner : workers.get(id) ?? { refresh: async () => null } },
+    config: { get: async () => ({ config: {} }) },
+    providers: {
+      listModels: async () => ({ models: [{ id: "m", label: "M", thinkingOptions: controls.thinkingOptions ?? [{ id: "low", label: "Low" }, { id: "high", label: "High" }], defaultThinkingOptionId: controls.defaultThinking ?? "low" }, { id: "m1", label: "M1" }, { id: "m2", label: "M2" }] }),
+      listModes: async () => ({ modes: controls.modes ?? [{ id: "build", label: "Build" }, { id: "plan", label: "Plan" }] }),
+      listControls: async () => ({ options: controls.options ?? { auto_accept: false, permission: "ask" }, controls: controls.controls ?? [{ type: "toggle", key: "auto_accept", label: "Auto-accept", defaultValue: false }] }),
+      snapshot: async () => ({ entries: [{ provider: "opencode", defaultModeId: controls.defaultMode ?? "build" }] }),
+    },
+    workspaces: { ref: () => ({ agents: { create: async ({ agentId, config }: { agentId: string; config: any }) => {
+      launches.push(agentId);
+      const w = makeWorker(agentId, config);
+      workers.set(agentId, w);
+      return w;
+    } } }) },
+  } as unknown as PaseoApi;
+
+  const provider = createProvider({
+    getPaseo: () => paseo,
+    usage: options.usageStore,
+    stopBackendAgent: async (id: string) => {
+      stopCalls.push(id);
+      if (options.stopBackendAgent) return options.stopBackendAgent(id);
+    },
+    setBackendMode: async (id: string, mode: string) => {
+      modeCalls.push({ id, mode });
+      if (options.setBackendMode) return options.setBackendMode(id, mode);
+      for (const w of workers.values()) w.runtimeInfo.modeId = mode;
+    },
+    setBackendThinking: async (id: string, thinking: string) => {
+      thinkingCalls.push({ id, thinking });
+      if (options.setBackendThinking) return options.setBackendThinking(id, thinking);
+      for (const w of workers.values()) w.runtimeInfo.thinkingOptionId = thinking;
+    },
+    getPresets: async () => options.presets ?? [{
+      id: "cheapskate", name: "Cheapskate", chain: "opencode/m", billing: "free-only",
+      costs: { "opencode/m": "free" }, overload: false, autoReturn: false,
+    }],
+  });
+  const connection = await provider.connect({ versions: [PROVIDER_PROTOCOL_VERSION], capabilities: [] });
+  const events: ProviderEvent[] = [];
+  let pending = Promise.withResolvers<Extract<ProviderEvent, { type: "session.turn" }>>();
+  connection.onEvent((event) => {
+    events.push(event);
+    if (event.type === "session.turn" && event.state !== "started") { pending.resolve(event); pending = Promise.withResolvers(); }
+  });
+  await connection.send({
+    type: "session.open", requestId: "open", sessionId: "session", history: "skip",
+    config: { cwd: home, env: { [ownerEnvKey]: ownerId }, mcpServers: {}, model: (options.presets?.[0]?.id ?? "cheapskate"), mode: options.mode ?? "build", thinkingOption: options.thinking ?? "low", persist: true, settings: {}, providerOptions: options.options ?? { auto_accept: false } },
+  });
+  const prompt = async (id: string, text = id) => {
+    const turn = pending.promise;
+    await connection.send({ type: "session.prompt", sessionId: "session", prompt: { clientMessageId: id, delivery: "auto", input: { type: "message", content: [{ type: "text", text }] } } });
+    return turn;
+  };
+  const interrupt = () => connection.send({ type: "session.interrupt", requestId: "interrupt", sessionId: "session" });
+  const configure = (changes: any) => connection.send({ type: "session.configure", requestId: "cfg", sessionId: "session", changes });
+  const waitForTurn = () => pending.promise;
+  const worker = () => [...workers.values()][0];
+  return { connection, events, archived, stopCalls, launches, sends, modeCalls, thinkingCalls, optionCalls, prompt, interrupt, configure, waitForTurn, waitForSend, worker, ownerId };
+}
+
+test("stop after output keeps the worker and reuses the native session", { timeout: 5000 }, async (t) => {
+  const usageStore = createUsageStore();
+  t.after(() => usageStore.close());
+  const h = await setupKeepSessionHarness(t, {
+    name: "stop-keep",
+    options: { auto_accept: true },
+    runtime: { lastUsage: { inputTokens: 99, cachedInputTokens: 1, outputTokens: 2 }, status: "running" },
+    usageStore,
+    send: async ({ turnId, sendCount, emit }) => {
+      emit({ type: "turn_started", turnId });
+      if (sendCount === 1) {
+        emit({ type: "timeline", turnId, item: { type: "assistant_message", text: "partial", messageId: "m1" } });
+        return; // interrupt aborts runBackend
+      }
+      // Second turn reports no usage and the agent's lastUsage is unchanged.
+      emit({ type: "timeline", turnId, item: { type: "assistant_message", text: "done", messageId: "m2" } });
+      emit({ type: "turn_completed", turnId });
+      return;
+    },
+  });
+  try {
+    const turnPromise = h.waitForTurn();
+    const sendPromise = h.connection.send({ type: "session.prompt", sessionId: "session", prompt: { clientMessageId: "msg1", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "first" }] } } });
+    await h.waitForSend(1);
+    h.worker().refresh = async () => { h.worker().status = "idle"; return { agent: h.worker(), project: null }; };
+    await h.interrupt();
+    const outcome = await turnPromise;
+    await sendPromise;
+    assert.equal(outcome.state, "canceled");
+    const workerId = h.launches[0];
+    assert.ok(workerId);
+    assert.deepEqual(h.stopCalls, [workerId]);
+    assert.deepEqual(h.archived, []);
+    assert.equal(h.launches.length, 1);
+    assert.deepEqual(h.sends, ["first"]);
+
+    const outcome2 = await h.prompt("msg2", "second");
+    assert.equal(outcome2.state, "completed");
+    assert.deepEqual(h.launches, [workerId], "no new agent created");
+    assert.deepEqual(h.sends, ["first", "second"]);
+    // The stopped turn was canceled before completion so it recorded no usage.
+    // The later turn reported no usage and the worker snapshot was unchanged, so the
+    // stale 99/1/2 snapshot must NOT be credited again; it is counted as missing.
+    assert.deepEqual(usageStore.summary().rows, [{
+      providerId: "opencode", modelId: "m", inputTokens: null, cachedInputTokens: null, outputTokens: null, completedTurns: 1, incompleteTurns: 1,
+    }]);
+  } finally {
+    await h.connection.close();
+  }
+});
+
+test("stop before output archives and hands off on the next turn", { timeout: 5000 }, async (t) => {
+  const h = await setupKeepSessionHarness(t, {
+    name: "stop-noout",
+    options: {},
+    send: async ({ turnId, sendCount, emit }) => {
+      emit({ type: "turn_started", turnId });
+      if (sendCount === 1) return; // no output, interrupted
+      emit({ type: "timeline", turnId, item: { type: "assistant_message", text: "ok", messageId: "m2" } });
+      emit({ type: "turn_completed", turnId });
+      return;
+    },
+  });
+  try {
+    const turnPromise = h.waitForTurn();
+    const sendPromise = h.connection.send({ type: "session.prompt", sessionId: "session", prompt: { clientMessageId: "msg1", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "first" }] } } });
+    await h.waitForSend(1);
+    await h.interrupt();
+    const outcome = await turnPromise;
+    await sendPromise;
+    assert.equal(outcome.state, "canceled");
+    assert.deepEqual(h.stopCalls, [], "no stop when no meaningful output");
+    assert.equal(h.archived.length, 1);
+    const workerId = h.launches[0];
+    assert.ok(workerId);
+    assert.equal(h.launches.length, 1);
+
+    const outcome2 = await h.prompt("msg2", "second");
+    assert.equal(outcome2.state, "completed");
+    assert.equal(h.launches.length, 2, "new agent created");
+    assert.notEqual(h.launches[1], workerId);
+    assert.match(h.sends[1], /<recent_conversation>/, "handoff included");
+    assert.match(h.sends[1], /second$/);
+  } finally {
+    await h.connection.close();
+  }
+});
+
+test("stop dependency throws or status not idle after stop archives the worker", { timeout: 5000 }, async (t) => {
+  for (const scenario of ["throws", "running"] as const) {
+    await t.test(scenario, async (t) => {
+      const h = await setupKeepSessionHarness(t, {
+        name: `stop-${scenario}`,
+        options: {},
+        runtime: { status: scenario === "running" ? "running" : "idle" },
+        stopBackendAgent: async () => { if (scenario === "throws") throw new Error("stop failed"); },
+        send: async ({ turnId, sendCount, emit }) => {
+          emit({ type: "turn_started", turnId });
+          if (sendCount === 1) {
+            emit({ type: "timeline", turnId, item: { type: "assistant_message", text: "partial", messageId: "m1" } });
+            return;
+          }
+          emit({ type: "timeline", turnId, item: { type: "assistant_message", text: "ok", messageId: "m2" } });
+          emit({ type: "turn_completed", turnId });
+          return;
+        },
+      });
+      try {
+        const turnPromise = h.waitForTurn();
+        const sendPromise = h.connection.send({ type: "session.prompt", sessionId: "session", prompt: { clientMessageId: "msg1", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "first" }] } } });
+        await h.waitForSend(1);
+        if (scenario === "running") h.worker().refresh = async () => ({ agent: h.worker(), project: null });
+        await h.interrupt();
+        const outcome = await turnPromise;
+        await sendPromise;
+        assert.equal(outcome.state, "canceled");
+        assert.equal(h.archived.length, 1);
+        const outcome2 = await h.prompt("msg2", "second");
+        assert.equal(outcome2.state, "completed");
+        assert.equal(h.launches.length, 2, "new agent after unsafe stop");
+        assert.match(h.sends[1], /<recent_conversation>/);
+      } finally {
+        await h.connection.close();
+      }
+    });
+  }
+});
+
+test("in-place settings update keeps worker and avoids handoff", { timeout: 5000 }, async (t) => {
+  const order: string[] = [];
+  const h = await setupKeepSessionHarness(t, {
+    name: "inplace",
+    options: { auto_accept: true, permission: "ask" },
+    thinking: "low",
+    runtime: { modeId: "build", thinkingOptionId: "low" },
+    setBackendMode: async (_id, mode) => { order.push("mode"); h.worker().runtimeInfo.modeId = mode; },
+    setBackendThinking: async (_id, thinking) => { order.push("thinking"); h.worker().runtimeInfo.thinkingOptionId = thinking; },
+  });
+  try {
+    const out1 = await h.prompt("msg1", "first");
+    assert.equal(out1.state, "completed");
+    const workerId = h.launches[0];
+    assert.ok(workerId);
+    const w = h.worker();
+    const orig = w.setOptions.bind(w);
+    w.setOptions = async (patch: Record<string, unknown>) => { order.push("options"); return orig(patch); };
+
+    // Leaving OpenCode's build mode turns auto_accept off.
+    await h.configure({ mode: "plan", thinkingOption: "high" });
+    const out2 = await h.prompt("msg2", "second");
+    assert.equal(out2.state, "completed");
+    assert.deepEqual(h.launches, [workerId], "reused worker");
+    assert.deepEqual(h.archived, []);
+    assert.deepEqual(h.optionCalls, [{ id: workerId, patch: { auto_accept: false } }]);
+    assert.deepEqual(h.modeCalls, [{ id: workerId, mode: "plan" }]);
+    assert.deepEqual(h.thinkingCalls, [{ id: workerId, thinking: "high" }]);
+    assert.deepEqual(order, ["options", "mode", "thinking"], "options applied before mode and thinking");
+    assert.deepEqual(h.sends, ["first", "second"]);
+    assert.doesNotMatch(h.sends[1], /<recent_conversation>/);
+  } finally {
+    await h.connection.close();
+  }
+});
+
+test("in-place update failure or verification mismatch archives and starts fresh", { timeout: 5000 }, async (t) => {
+  for (const scenario of ["throws", "mismatch"] as const) {
+    await t.test(scenario, async (t) => {
+      const h = await setupKeepSessionHarness(t, {
+        name: `inplace-${scenario}`,
+        options: { auto_accept: false },
+        thinking: "low",
+        runtime: { modeId: "build", thinkingOptionId: "low" },
+        setBackendMode: async (_id, _mode) => {
+          if (scenario === "throws") throw new Error("boom");
+          // mismatch: leave runtime reporting build
+          const worker = h.worker();
+          worker.runtimeInfo.modeId = "build";
+        },
+      });
+      try {
+        await h.prompt("msg1", "first");
+        await h.configure({ mode: "plan" });
+        const out2 = await h.prompt("msg2", "second");
+        assert.equal(out2.state, "completed");
+        assert.equal(h.archived.length, 1);
+        assert.equal(h.launches.length, 2);
+        assert.match(h.sends[1], /<recent_conversation>/);
+      } finally {
+        await h.connection.close();
+      }
+    });
+  }
+});
+
+test("interrupt during in-place verification archives worker and hands off", { timeout: 5000 }, async (t) => {
+  const refreshStarted = Promise.withResolvers<void>();
+  const releaseRefresh = Promise.withResolvers<void>();
+  const h = await setupKeepSessionHarness(t, {
+    name: "interrupt-inplace-verify",
+    options: { auto_accept: false },
+    thinking: "low",
+    runtime: { modeId: "build", thinkingOptionId: "low" },
+    setBackendThinking: async (_id, thinking) => {
+      const w = h.worker();
+      w.runtimeInfo.thinkingOptionId = thinking;
+      w.refresh = async () => {
+        refreshStarted.resolve();
+        await releaseRefresh.promise;
+        return { agent: w, project: null };
+      };
+    },
+  });
+  try {
+    const out1 = await h.prompt("msg1", "first");
+    assert.equal(out1.state, "completed");
+    const firstWorker = h.launches[0];
+    assert.ok(firstWorker);
+
+    await h.configure({ thinkingOption: "high" });
+
+    const turn2 = h.waitForTurn();
+    const send2 = h.connection.send({
+      type: "session.prompt", sessionId: "session",
+      prompt: { clientMessageId: "msg2", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "second" }] } },
+    });
+    await refreshStarted.promise;
+    const interruptPromise = h.interrupt();
+    releaseRefresh.resolve();
+    await interruptPromise;
+    const out2 = await turn2;
+    await send2;
+
+    assert.equal(out2.state, "canceled");
+    assert.deepEqual(h.archived, [firstWorker]);
+    assert.deepEqual(h.sends, ["first"], "msg2 must not be sent to the kept worker");
+
+    const out3 = await h.prompt("msg3", "third");
+    assert.equal(out3.state, "completed");
+    assert.equal(h.launches.length, 2);
+    assert.notEqual(h.launches[1], firstWorker);
+    assert.match(h.sends[1], /<recent_conversation>/);
+    assert.match(h.sends[1], /third$/);
+  } finally {
+    releaseRefresh.resolve();
+    await h.connection.close();
+  }
+});
+
+test("removed option between turns archives instead of guessing reset", { timeout: 5000 }, async (t) => {
+  const h = await setupKeepSessionHarness(t, {
+    name: "removed-opt",
+    options: { auto_accept: true, custom_flag: "on" },
+    controls: { options: { auto_accept: false }, controls: [{ type: "toggle", key: "auto_accept", label: "Auto-accept", defaultValue: false }] },
+    runtime: { modeId: "build", thinkingOptionId: "low" },
+  });
+  try {
+    await h.prompt("msg1", "first");
+    // Remove an option key that has no default in controls (custom_flag).
+    await h.configure({ providerOptions: { custom_flag: null } });
+    const out2 = await h.prompt("msg2", "second");
+    assert.equal(out2.state, "completed");
+    assert.deepEqual(h.optionCalls, [], "setOptions must not be called for removed key");
+    assert.equal(h.archived.length, 1);
+    assert.equal(h.launches.length, 2);
+    assert.match(h.sends[1], /<recent_conversation>/);
+  } finally {
+    await h.connection.close();
+  }
+});
+
+test("in-place update keeps session when thinking is not reported", { timeout: 5000 }, async (t) => {
+  const h = await setupKeepSessionHarness(t, {
+    name: "inplace-null-thinking",
+    options: { auto_accept: false },
+    thinking: "low",
+    runtime: { modeId: "build", thinkingOptionId: null },
+    setBackendThinking: async () => { /* provider does not report thinking; leave null */ },
+  });
+  try {
+    await h.prompt("msg1", "first");
+    await h.configure({ thinkingOption: "high" });
+    const out2 = await h.prompt("msg2", "second");
+    assert.equal(out2.state, "completed");
+    assert.deepEqual(h.archived, []);
+    assert.equal(h.launches.length, 1);
+    const workerId = h.launches[0];
+    assert.deepEqual(h.thinkingCalls, [{ id: workerId, thinking: "high" }]);
+    assert.doesNotMatch(h.sends[1], /<recent_conversation>/);
+  } finally {
+    await h.connection.close();
+  }
+});
+
+test("changing backend or chain still archives the worker", { timeout: 5000 }, async (t) => {
+  const h = await setupKeepSessionHarness(t, {
+    name: "change-backend",
+    options: {},
+    thinking: "low",
+    runtime: { modeId: "build", thinkingOptionId: "low" },
+    presets: [
+      { id: "a", name: "A", chain: "opencode/m1", billing: "free-only", costs: { "opencode/m1": "free" }, overload: false, autoReturn: false },
+      { id: "b", name: "B", chain: "opencode/m2", billing: "free-only", costs: { "opencode/m2": "free" }, overload: false, autoReturn: false },
+    ],
+  });
+  try {
+    const out1 = await h.prompt("msg1", "first");
+    assert.equal(out1.state, "completed");
+    const firstWorker = h.launches[0];
+    assert.ok(firstWorker);
+
+    await h.configure({ model: "b" });
+    const out2 = await h.prompt("msg2", "second");
+    assert.equal(out2.state, "completed");
+    assert.deepEqual(h.archived, [firstWorker]);
+    assert.equal(h.launches.length, 2);
+    assert.notEqual(h.launches[1], firstWorker);
+    assert.match(h.sends[1], /<recent_conversation>/);
+  } finally {
+    await h.connection.close();
+  }
+});
+
 type SteerBackendEvent = { event:
   | { type: "turn_started" | "turn_completed" | "turn_canceled"; turnId: string }
   | { type: "turn_failed"; turnId: string; error: string; code?: string; diagnostic?: string }
