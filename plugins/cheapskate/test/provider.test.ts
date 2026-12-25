@@ -1521,6 +1521,60 @@ test("in-place update failure or verification mismatch archives and starts fresh
   }
 });
 
+test("interrupt during in-place verification archives worker and hands off", { timeout: 5000 }, async (t) => {
+  const refreshStarted = Promise.withResolvers<void>();
+  const releaseRefresh = Promise.withResolvers<void>();
+  const h = await setupKeepSessionHarness(t, {
+    name: "interrupt-inplace-verify",
+    options: { auto_accept: false },
+    thinking: "low",
+    runtime: { modeId: "build", thinkingOptionId: "low" },
+    setBackendThinking: async (_id, thinking) => {
+      const w = h.worker();
+      w.runtimeInfo.thinkingOptionId = thinking;
+      w.refresh = async () => {
+        refreshStarted.resolve();
+        await releaseRefresh.promise;
+        return { agent: w, project: null };
+      };
+    },
+  });
+  try {
+    const out1 = await h.prompt("msg1", "first");
+    assert.equal(out1.state, "completed");
+    const firstWorker = h.launches[0];
+    assert.ok(firstWorker);
+
+    await h.configure({ thinkingOption: "high" });
+
+    const turn2 = h.waitForTurn();
+    const send2 = h.connection.send({
+      type: "session.prompt", sessionId: "session",
+      prompt: { clientMessageId: "msg2", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "second" }] } },
+    });
+    await refreshStarted.promise;
+    const interruptPromise = h.interrupt();
+    releaseRefresh.resolve();
+    await interruptPromise;
+    const out2 = await turn2;
+    await send2;
+
+    assert.equal(out2.state, "canceled");
+    assert.deepEqual(h.archived, [firstWorker]);
+    assert.deepEqual(h.sends, ["first"], "msg2 must not be sent to the kept worker");
+
+    const out3 = await h.prompt("msg3", "third");
+    assert.equal(out3.state, "completed");
+    assert.equal(h.launches.length, 2);
+    assert.notEqual(h.launches[1], firstWorker);
+    assert.match(h.sends[1], /<recent_conversation>/);
+    assert.match(h.sends[1], /third$/);
+  } finally {
+    releaseRefresh.resolve();
+    await h.connection.close();
+  }
+});
+
 test("removed option between turns archives instead of guessing reset", { timeout: 5000 }, async (t) => {
   const h = await setupKeepSessionHarness(t, {
     name: "removed-opt",

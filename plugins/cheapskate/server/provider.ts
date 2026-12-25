@@ -682,9 +682,9 @@ class Session {
       if (changedThinking && requested.thinking) {
         await (this.dependencies.setBackendThinking ?? setBackendThinking)(worker.id, requested.thinking);
       }
-      if (signal.aborted) return false;
       const kept = await canKeepWorker(agent);
       if (!kept) return false;
+      if (signal.aborted) return false;
       if (changedMode && agent.runtimeInfo?.modeId != null && agent.runtimeInfo.modeId !== requested.mode) return false;
       if (changedThinking && agent.runtimeInfo?.thinkingOptionId != null && agent.runtimeInfo.thinkingOptionId !== requested.thinking) return false;
       if (changedOptionKeys.length && agent.options) {
