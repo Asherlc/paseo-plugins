@@ -28,6 +28,8 @@ Use **Add chain** to give another route its own name, backends, and routing poli
 
 ## Composer controls
 
+You can send instructions while a backend is working. Claude, Codex, and OpenCode take them straight away, while other backends get them when they finish. After Stop, an unsent instruction goes with your next message.
+
 Cheapskate shows the primary backend's thinking levels, permission modes, and provider controls in a draft. A running chat shows the controls of its active backend. You can change the permission mode while a backend is responding. Cheapskate keeps the turn running and asks the backend to switch modes through the host's Paseo CLI. The provider determines when the change takes effect. For Codex, it applies on the next turn. Auto-accept can also be changed during a response. Other controls can be changed between turns. If you stop a turn, Cheapskate asks the backend to stop too and keeps the same session when Paseo confirms the backend is idle. When you change settings between turns, Cheapskate tries to update the same backend in place and keeps the session when Paseo confirms the change; otherwise it starts a new session with recent context.
 
 Select the backend name next to the composer to see the reason for the latest switch. **Try primary again** queues the first choice for the next message. Cheapskate checks permission compatibility and runs the ordinary fallback chain if that backend fails.

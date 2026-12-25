@@ -76,7 +76,7 @@ test("recovery uses explicit provider timing and otherwise keeps the active back
 });
 
 function handoffPrompt(recent: Parameters<typeof prepareHandoff>[0]["recent"], latest: string, window?: number) {
-  return prepareHandoff({ recent, latest, window, current: "current", signal: new AbortController().signal });
+  return prepareHandoff({ recent, latest, window, isCurrent: (id) => id === "current", signal: new AbortController().signal });
 }
 
 test("handoff includes the latest request and bounded context, excluding reasoning and tool payloads", async () => {
@@ -121,7 +121,7 @@ test("a large handoff keeps the opening requirement and recent detail within the
 test("a large text attachment takes priority over handoff history", async () => {
   const prompt = await prepareHandoff({
     recent: [{ type: "user_message", text: "Older requirement" }],
-    current: "current", latest: "Review this attachment", attachmentTextBytes: 2200,
+    isCurrent: (id) => id === "current", latest: "Review this attachment", attachmentTextBytes: 2200,
     window: 1000, signal: new AbortController().signal,
   });
   assert.equal(prompt, "Review this attachment");
@@ -144,7 +144,7 @@ test("a handoff archive excludes the active request even if that request left th
   archive = rememberHandoff(archive, { type: "user_message", text: "Repeat this text", clientMessageId: "current" });
   const prompt = await prepareHandoff({
     timeline: { refetch: async () => { throw new Error("Timeline unavailable"); } },
-    archive, recent: [], current: "current", latest: "Repeat this text", signal: new AbortController().signal,
+    archive, recent: [], isCurrent: (id) => id === "current", latest: "Repeat this text", signal: new AbortController().signal,
   });
   assert.match(prompt, /Opening requirement/);
   assert.equal(prompt.match(/Repeat this text/g)?.length, 2);
@@ -156,7 +156,7 @@ test("canceling a handoff releases a pending timeline read", async () => {
   const result = prepareHandoff({
     timeline: { refetch: () => lookup.promise },
     recent: [{ type: "user_message", text: "Saved requirement" }],
-    current: "current", latest: "Continue", signal: stop.signal,
+    isCurrent: (id) => id === "current", latest: "Continue", signal: stop.signal,
   });
   stop.abort();
   const timeout = Symbol("timeout");

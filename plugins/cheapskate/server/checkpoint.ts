@@ -7,6 +7,9 @@ import type { ProviderTimelineItem, ProviderUsage } from "@getpaseo/plugin/serve
 import type { Options } from "./controls";
 import type { QuotaReset } from "./routing";
 import type { HandoffArchive } from "./handoff";
+import type { Message } from "./backend";
+
+export type HeldPrompt = { clientMessageId: string; message: Message };
 
 export type WorkerState = {
   id: string;
@@ -22,6 +25,7 @@ export type Checkpoint = {
   lastSelection?: string;
   presetId?: string;
   limits?: Record<string, QuotaReset>;
+  held?: HeldPrompt[];
 };
 
 export function createCheckpoint(owner: string) {
