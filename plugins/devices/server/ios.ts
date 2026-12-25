@@ -9,18 +9,16 @@ import { keyEvents } from "../shared/keyboard";
 import { run, sleep, waitFor } from "./exec";
 import { forget, type Frame } from "./frames";
 import { ADDON_NODE, pluginDir, pluginRequire } from "./paths";
+import { xcodeGuard } from "./xcode";
 
 const WebSocket = pluginRequire("ws") as typeof WebSocketType;
-const simctl = (args: string[], timeoutMs?: number) => run("xcrun", ["simctl", ...args], timeoutMs);
+const simctl = async (args: string[], timeoutMs?: number) => {
+  await xcodeGuard.ensureReady();
+  return run("xcrun", ["simctl", ...args], timeoutMs);
+};
 
-export async function iosAvailability(): Promise<{ available: boolean; reason: string }> {
-  if (process.platform !== "darwin") return { available: false, reason: "iOS simulators need a Mac" };
-  try {
-    await simctl(["help"], 10_000);
-    return { available: true, reason: "" };
-  } catch {
-    return { available: false, reason: "Xcode command line tools (xcrun simctl) aren't installed" };
-  }
+export function iosAvailability(): Promise<{ available: boolean; reason: string }> {
+  return xcodeGuard.checkAvailability();
 }
 
 type SimctlDevice = { isAvailable: boolean; udid: string; name: string; state: string; deviceTypeIdentifier: string };
