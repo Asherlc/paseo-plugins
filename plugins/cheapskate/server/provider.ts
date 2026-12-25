@@ -340,7 +340,8 @@ type Turn = {
   activeBackend?: {
     controls: BackendControls;
     applyMode(mode: string): Promise<void>;
-    modeChange?: Promise<void>;
+    applyAutoAccept(value: boolean): Promise<void>;
+    pendingChange?: Promise<void>;
   };
   billing?: { id: string; resolve(allowed: boolean): void };
   receipt: Omit<Receipt, "state">;
@@ -444,22 +445,42 @@ class Session {
   async configure(changes: ProviderConfigChanges) {
     if (this.configuring) throw new Error("Wait for the active Cheapskate operation to finish.");
     if (this.turn) {
-      if (changes.mode === undefined || changes.model !== undefined || changes.thinkingOption !== undefined
-        || Object.keys(changes.providerOptions ?? {}).length || Object.keys(changes.settings ?? {}).length) {
+      const providerOptions = changes.providerOptions;
+      const settings = changes.settings;
+      if (providerOptions && Object.keys(providerOptions).length > 0 && settings && Object.keys(settings).length > 0) {
+        throw new Error("Wait for the active Cheapskate operation to finish.");
+      }
+      const options = { ...providerOptions, ...settings };
+      const keys = Object.keys(options);
+      const isAutoAcceptOnly = changes.mode === undefined && changes.model === undefined
+        && changes.thinkingOption === undefined
+        && keys.length === 1 && keys[0] === "auto_accept" && typeof options.auto_accept === "boolean";
+      const isModeOnly = changes.mode !== undefined && changes.model === undefined
+        && changes.thinkingOption === undefined && keys.length === 0;
+      if (!isAutoAcceptOnly && !isModeOnly) {
         throw new Error("Wait for the active Cheapskate operation to finish.");
       }
       const active = this.turn.activeBackend;
       if (!active || this.turn.stop.signal.aborted) {
-        throw new Error("Cheapskate is between backend attempts. Try changing the mode when a backend is running.");
-      }
-      const mode = changes.mode ?? active.controls.defaultMode;
-      if (!mode || !active.controls.modes.some(({ id }) => id === mode)) {
-        throw new Error(`The current backend does not offer permission mode ${mode ?? "default"}.`);
+        throw new Error("Cheapskate is between backend attempts. Try changing it when a backend is running.");
       }
       this.configuring = true;
       try {
-        active.modeChange = active.applyMode(mode);
-        await active.modeChange;
+        if (isAutoAcceptOnly) {
+          const controls = this.backend?.controls ?? active.controls.controls;
+          if (!controls.some((control) => control.type === "toggle" && control.key === "auto_accept")) {
+            throw new Error("The current backend does not support auto_accept toggling.");
+          }
+          active.pendingChange = active.applyAutoAccept(options.auto_accept as boolean);
+          await active.pendingChange;
+        } else {
+          const mode = changes.mode ?? active.controls.defaultMode;
+          if (!mode || !active.controls.modes.some(({ id }) => id === mode)) {
+            throw new Error(`The current backend does not offer permission mode ${mode ?? "default"}.`);
+          }
+          active.pendingChange = active.applyMode(mode);
+          await active.pendingChange;
+        }
       } finally {
         this.configuring = false;
       }
@@ -984,6 +1005,15 @@ class Session {
               } });
             }
           },
+          applyAutoAccept: async (value) => {
+            await agent.setOptions({ auto_accept: value });
+            requested.options = { ...requested.options, auto_accept: value };
+            worker.config = requested;
+            source = backend;
+            intent.mode = requested.mode;
+            intent.options = requested.options;
+            this.publishConfig();
+          },
         };
         if (!signal.aborted) turn.activeBackend = active;
         const outcome = signal.aborted ? { state: "canceled" as const, meaningful: false } : await runBackend({
@@ -994,7 +1024,7 @@ class Session {
         }).finally(async () => {
           turn.activeBackend = undefined;
           // Let any admitted change settle before refreshing or routing to another worker.
-          await active.modeChange?.catch(() => {});
+          await active.pendingChange?.catch(() => {});
         });
         if (outcome.state === "canceled" && outcome.meaningful) {
           const kept = await this.stopWorker(paseo, worker);

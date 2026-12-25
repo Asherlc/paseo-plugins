@@ -101,6 +101,7 @@ export function fallbackOptions(
   destination: ModeCatalog,
   options: Options,
   mode?: string,
+  sourceMode?: string,
 ): Options | null {
   if (source.id === destination.id) return options;
   const entries = Object.entries(options).filter(([key, value]) =>
@@ -112,7 +113,11 @@ export function fallbackOptions(
   if (entries.some(([key]) => key !== "auto_accept")) return null;
   if (destination.family === "opencode") {
     // A cross-provider read-only mapping cannot rely on workspace permission defaults.
-    return { auto_accept: false, permission: mode === "plan" ? "deny" : "ask" };
+    const ranks = Object.hasOwn(permissionRanks, source.family) ? permissionRanks[source.family] : undefined;
+    const sourceRank = sourceMode && ranks && Object.hasOwn(ranks, sourceMode) ? ranks[sourceMode] : undefined;
+    const unrestricted = sourceRank === 4 && isOpenCodeBuildMode(mode);
+    const autoAccept = unrestricted && options.auto_accept !== false;
+    return { auto_accept: autoAccept, permission: mode === "plan" ? "deny" : "ask" };
   }
   if (source.family === destination.family && entries.length) return null;
   return {};
@@ -123,7 +128,7 @@ export function routePermissions(
 ) {
   const mode = closestMode(desired, source, destination);
   if (mode === null) return null;
-  const mapped = fallbackOptions(source, destination, options, mode);
+  const mapped = fallbackOptions(source, destination, options, mode, desired);
   return mapped === null ? null : { mode, options: mapped };
 }
 

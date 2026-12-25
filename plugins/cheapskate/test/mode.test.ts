@@ -227,3 +227,157 @@ async function assertModeChanges(t: TestContext, startsOnCursor: boolean) {
     await connection.close();
   }
 }
+
+
+test("mid-turn auto_accept toggle applies to the running backend and carries into fallback", { timeout: 5000 }, async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "cheapskate-auto-accept-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(async () => {
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  });
+
+  const ownerId = "owner-auto-accept";
+  const owner = {
+    agent: { workspaceId: "workspace", metadata: {} },
+    refresh: async () => owner,
+    setMetadata: async () => {},
+    timeline: { append: async () => {} },
+  };
+  type BackendEvent = { event:
+    | { type: "turn_started" | "turn_completed"; turnId: string }
+    | { type: "turn_failed"; turnId: string; error: string; code: string } };
+  const launches: { provider: string; options: Record<string, unknown> }[] = [];
+  let archives = 0;
+  let failOptionChange = false;
+  let holdOptionChange: PromiseWithResolvers<void> | undefined;
+  const optionChangeStarted = Promise.withResolvers<void>();
+  let turnStarted = Promise.withResolvers<(fail?: boolean) => void>();
+  let nativeOptions: Record<string, unknown> = {};
+  let listener: (event: BackendEvent) => void = () => {};
+  const backend = {
+    get runtimeInfo() { return { modeId: "build" }; },
+    get options() { return nativeOptions; },
+    refresh: async () => ({}),
+    archive: async () => { archives++; },
+    async setOptions(patch: Record<string, unknown>) {
+      if (holdOptionChange) { optionChangeStarted.resolve(); await holdOptionChange.promise; }
+      if (failOptionChange) throw new Error("Backend refused option change.");
+      nativeOptions = { ...nativeOptions, ...patch };
+    },
+    timeline: {
+      subscribe(callback: (event: BackendEvent) => void) {
+        listener = callback;
+        return Object.assign(() => {}, { ready: Promise.resolve() });
+      },
+    },
+    async send(_text: string) {
+      const turnId = String(launches.length) + ":" + Math.random();
+      listener({ event: { type: "turn_started", turnId } });
+      const provider = launches.at(-1)?.provider;
+      if (provider === "opencode/backup") {
+        listener({ event: { type: "turn_completed", turnId } });
+      } else {
+        turnStarted.resolve((fail) => listener({ event: fail
+          ? { type: "turn_failed", turnId, error: "Rate limited", code: "429" }
+          : { type: "turn_completed", turnId } }));
+      }
+    },
+  };
+  const paseo = {
+    agents: { ref: (id: string) => id === ownerId ? owner : backend },
+    config: { get: async () => ({ config: {} }) },
+    providers: {
+      listModels: async () => ({ models: [{ id: "local", label: "Local" }, { id: "backup", label: "Backup" }] }),
+      listModes: async () => ({ modes: [{ id: "build", label: "Build" }, { id: "plan", label: "Plan" }] }),
+      listControls: async () => ({
+        options: {}, controls: [{ type: "toggle", key: "auto_accept", label: "Auto-accept", defaultValue: false }],
+      }),
+      snapshot: async () => ({ entries: [] }),
+    },
+    workspaces: { ref: () => ({ agents: {
+      async create({ agentId, config }: { agentId: string; config: { provider: string; modeId?: string; options: Record<string, unknown> } }) {
+        launches.push({ provider: config.provider, options: { ...config.options } });
+        nativeOptions = { ...config.options };
+        return Object.assign(backend, { id: agentId });
+      },
+    } }) },
+  } as unknown as PaseoApi;
+  const connection = await createProvider({
+    getPaseo: () => paseo,
+    getPresets: async () => [{ id: "cheapskate", name: "Cheapskate", ...chainSettings.parse({ chain: "opencode/local\nopencode/backup" }) }],
+  }).connect({ versions: [PROVIDER_PROTOCOL_VERSION], capabilities: [] });
+  const events: ProviderEvent[] = [];
+  let finished = Promise.withResolvers<string>();
+  connection.onEvent((event) => {
+    events.push(event);
+    if (event.type === "session.turn" && event.state !== "started") finished.resolve(event.state);
+  });
+  const prompt = (id: string) => connection.send({
+    type: "session.prompt", sessionId: "session",
+    prompt: { clientMessageId: id, delivery: "auto", input: { type: "message", content: [{ type: "text", text: id }] } },
+  });
+  const configure = (requestId: string, changes: any) => connection.send({
+    type: "session.configure", sessionId: "session", requestId, changes,
+  });
+  try {
+    await connection.send({
+      type: "session.open", requestId: "open", sessionId: "session", history: "skip",
+      config: { cwd: home, env: { [ownerEnvKey]: ownerId }, mcpServers: {}, model: "cheapskate", mode: "build", persist: true, settings: {}, providerOptions: { auto_accept: false } },
+    });
+
+    await prompt("first");
+    const completeFirst = await turnStarted.promise;
+    await configure("on", { providerOptions: { auto_accept: true } });
+    assert.deepEqual(events.find((e) => "requestId" in e && e.requestId === "on"), { type: "request.completed", requestId: "on" });
+    assert.equal(nativeOptions.auto_accept, true);
+    assert.equal(events.findLast((e) => e.type === "session.config")?.config.providerOptions?.auto_accept, true);
+    assert.equal(events.filter((e) => e.type === "session.turn" && e.state === "started").length, 1);
+
+    await configure("off", { providerOptions: { auto_accept: false } });
+    assert.equal(nativeOptions.auto_accept, false);
+    assert.equal(events.findLast((e) => e.type === "session.config")?.config.providerOptions?.auto_accept, false);
+
+    await configure("mixed-settings", { mode: "plan", providerOptions: {}, settings: { permission: "deny" } });
+    assert.deepEqual(events.find((e) => e.type === "request.failed" && e.requestId === "mixed-settings"),
+      { type: "request.failed", requestId: "mixed-settings", error: { message: "Wait for the active Cheapskate operation to finish." } });
+    await configure("mixed", { mode: "plan", providerOptions: { auto_accept: true } });
+    assert.deepEqual(events.find((e) => e.type === "request.failed" && e.requestId === "mixed"),
+      { type: "request.failed", requestId: "mixed", error: { message: "Wait for the active Cheapskate operation to finish." } });
+    await configure("other", { providerOptions: { permission: "deny" } });
+    assert.deepEqual(events.find((e) => e.type === "request.failed" && e.requestId === "other"),
+      { type: "request.failed", requestId: "other", error: { message: "Wait for the active Cheapskate operation to finish." } });
+    await configure("nullish", { providerOptions: { auto_accept: null } });
+    assert.deepEqual(events.find((e) => e.type === "request.failed" && e.requestId === "nullish"),
+      { type: "request.failed", requestId: "nullish", error: { message: "Wait for the active Cheapskate operation to finish." } });
+
+    failOptionChange = true;
+    const before = events.findLast((e) => e.type === "session.config")?.config.providerOptions?.auto_accept;
+    await configure("fail", { providerOptions: { auto_accept: true } });
+    assert.deepEqual(events.find((e) => e.type === "request.failed" && e.requestId === "fail"),
+      { type: "request.failed", requestId: "fail", error: { message: "Backend refused option change." } });
+    assert.equal(events.findLast((e) => e.type === "session.config")?.config.providerOptions?.auto_accept, before);
+    assert.equal(nativeOptions.auto_accept, false);
+    failOptionChange = false;
+
+    // toggle in flight when backend fails is awaited before worker is archived, and fallback launches with new value
+    holdOptionChange = Promise.withResolvers();
+    const pendingToggle = configure("inflight", { providerOptions: { auto_accept: true } });
+    await optionChangeStarted.promise;
+    completeFirst(true); // fail active backend while toggle is in flight
+    await new Promise<void>(setImmediate);
+    assert.equal(archives, 0, "fallback waits for the pending option change before retiring its backend");
+    holdOptionChange.resolve();
+    await pendingToggle;
+    assert.equal(await finished.promise, "completed");
+    assert.deepEqual(launches.map(({ provider, options }) => ({ provider, auto_accept: options.auto_accept })), [
+      { provider: "opencode/local", auto_accept: false },
+      { provider: "opencode/backup", auto_accept: true },
+    ]);
+  } finally {
+    holdOptionChange?.resolve();
+    await connection.close();
+  }
+});
