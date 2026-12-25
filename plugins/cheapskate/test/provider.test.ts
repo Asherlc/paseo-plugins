@@ -1657,16 +1657,18 @@ type SteerBackendEvent = { event:
 async function startSteerSession(t: TestContext, options: {
   chain: string;
   mode?: string;
+  home?: string;
   mappings?: { source: string; sourceMode: string; destination: string; destinationMode: string }[];
   timeline?: { append?: (...args: unknown[]) => Promise<void> | void; refetch?: () => Promise<unknown> };
 }) {
-  const home = await mkdtemp(join(tmpdir(), "cheapskate-steer-"));
+  const ownsHome = options.home === undefined;
+  const home = options.home ?? await mkdtemp(join(tmpdir(), "cheapskate-steer-"));
   const previousHome = process.env.PASEO_HOME;
   process.env.PASEO_HOME = home;
   t.after(async () => {
     if (previousHome === undefined) delete process.env.PASEO_HOME;
     else process.env.PASEO_HOME = previousHome;
-    await rm(home, { recursive: true, force: true });
+    if (ownsHome) await rm(home, { recursive: true, force: true });
   });
 
   const ownerId = "owner-steer";
@@ -1681,7 +1683,6 @@ async function startSteerSession(t: TestContext, options: {
   const started = new Map<string, string[]>();
   const turnCounts = new Map<string, number>();
   const deferredSends = new Map<string, PromiseWithResolvers<void>>();
-  const sendGates = new Map<string, PromiseWithResolvers<void>>();
   const steerFailures = new Map<string, Error>();
   const created: Array<{ provider: string; id: string }> = [];
   const archived: string[] = [];
@@ -1713,8 +1714,6 @@ async function startSteerSession(t: TestContext, options: {
       archive: async () => { archived.push(id); },
       timeline: { subscribe: (cb: (value: SteerBackendEvent) => void) => { listeners.set(provider, cb); return Object.assign(() => {}, { ready: Promise.resolve() }); } },
       send: async (text: string, sendOptions?: unknown) => {
-        const gate = sendGates.get(provider);
-        if (gate) { sendGates.delete(provider); await gate.promise; }
         sends.push({ provider, text, options: sendOptions });
         const behavior = (sendOptions as { activeTurnBehavior?: string } | undefined)?.activeTurnBehavior;
         if (behavior === "steer") {
@@ -1758,6 +1757,7 @@ async function startSteerSession(t: TestContext, options: {
   const provider = createProvider({
     getPaseo: () => paseo,
     getPresets: async () => [{ id: "cheapskate", name: "Cheapskate", ...chainSettings.parse({ chain: options.chain, ...(options.mappings ? { mappings: options.mappings } : {}) }) }],
+    stopBackendAgent: async () => {},
   });
   const connection = await provider.connect({ versions: [PROVIDER_PROTOCOL_VERSION], capabilities: [] });
   const events: ProviderEvent[] = [];
@@ -1782,7 +1782,7 @@ async function startSteerSession(t: TestContext, options: {
   };
 
   return {
-    home, ownerId, sends, events, connection, created, archived, paseo,
+    sends, events, connection, created, archived,
     prompt: (clientMessageId: string, text: string, delivery: "auto" | "steer" = "auto") => connection.send({
       type: "session.prompt", sessionId: "session",
       prompt: { clientMessageId, delivery, input: { type: "message", content: [{ type: "text", text }] } },
@@ -1793,7 +1793,6 @@ async function startSteerSession(t: TestContext, options: {
     deferSteer: (providerName: string) => { const d = Promise.withResolvers<void>(); deferredSends.set(providerName, d); return d; },
     holdCreate: () => { const d = Promise.withResolvers<void>(); createGate = d; createBlocked = false; return d; },
     wasCreateBlocked: () => createBlocked,
-    holdNextSend: (providerName: string) => { const d = Promise.withResolvers<void>(); sendGates.set(providerName, d); return d; },
     failSteer: (providerName: string, error: Error) => { steerFailures.set(providerName, error); },
     finished: () => finished.promise,
     resetFinished: () => { finished = Promise.withResolvers(); },
@@ -1894,7 +1893,7 @@ test("fallback after held steer keeps instruction once and excludes it from tran
   const s = await startSteerSession(t, {
     chain: "cursor/default\nopencode/gpt",
     mode: "agent",
-    mappings: [{ source: "cursor", sourceMode: "agent", destination: "opencode", destinationMode: "build" }],
+    mappings: [{ source: "cursor/default", sourceMode: "agent", destination: "opencode/gpt", destinationMode: "build" }],
   });
   try {
     await s.prompt("m1", "first");
@@ -1951,12 +1950,13 @@ test("a definite steer failure falls back to holding the message", { timeout: 50
     const turnId = await s.waitStarted("opencode/gpt");
     s.failSteer("opencode/gpt", new Error("nope"));
     await s.prompt("m2", "second", "steer");
-    await s.waitFor(() => s.sends.length >= 3 && s.events.some((event) => event.type === "session.notice" && "notice" in event && event.notice.title.includes("when it finishes")));
+    await s.waitFor(() => s.sends.length >= 2 && s.events.some((event) => event.type === "session.notice" && "notice" in event && event.notice.title.includes("when it finishes")));
+    s.emit("opencode/gpt", { type: "turn_completed", turnId });
+    const turnId2 = await s.waitStarted("opencode/gpt");
+    await s.waitFor(() => s.sends.length >= 3);
     assert.deepEqual(s.sends.map((send) => send.text), ["first", "second", "second"]);
     assert.equal((s.sends[1]?.options as { activeTurnBehavior?: string } | undefined)?.activeTurnBehavior, "steer");
     assert.notEqual((s.sends[2]?.options as { activeTurnBehavior?: string } | undefined)?.activeTurnBehavior, "steer");
-    s.emit("opencode/gpt", { type: "turn_completed", turnId });
-    const turnId2 = await s.waitStarted("opencode/gpt");
     s.emit("opencode/gpt", { type: "turn_completed", turnId: turnId2 });
     assert.equal((await s.finished()).state, "completed");
   } finally {
@@ -1974,99 +1974,7 @@ test("stop with a held message keeps it for the next prompt and after reopen", {
     await rm(home, { recursive: true, force: true });
   });
 
-  const ownerId = "owner-reopen";
-  const make = async (sessionId: string) => {
-    const owner = {
-      agent: { workspaceId: "workspace", metadata: {} as Record<string, unknown> },
-      refresh: async () => owner,
-      setMetadata: async () => {},
-      timeline: { append: async () => {}, refetch: async () => ({ entries: [], hasOlder: false, startCursor: null }) },
-    };
-    const sends: Array<{ provider: string; text: string; options?: unknown }> = [];
-    const listeners = new Map<string, (value: SteerBackendEvent) => void>();
-    const started = new Map<string, string[]>();
-    const turnCounts = new Map<string, number>();
-    const created: Array<{ provider: string; id: string }> = [];
-    const waitFor = async (predicate: () => boolean) => {
-      while (!predicate()) {
-        if (t.signal.aborted) throw new Error("test aborted");
-        await new Promise<void>((r) => setTimeout(r, 0));
-      }
-    };
-    const pushStarted = (provider: string, turnId: string) => {
-      const queue = started.get(provider) ?? [];
-      queue.push(turnId);
-      started.set(provider, queue);
-    };
-    const makeAgent = (provider: string, id: string, modeId: string) => ({
-      id,
-      runtimeInfo: { modeId, sessionId: `ses_${provider.replaceAll("/", "_")}` },
-      options: {} as Record<string, unknown>,
-      controls: [] as unknown[],
-      lastUsage: undefined as unknown,
-      refresh: async () => ({ agent: { status: "idle", runtimeInfo: { sessionId: `ses_${provider.replaceAll("/", "_")}` }, cwd: home } }),
-      archive: async () => {},
-      timeline: { subscribe: (cb: (value: SteerBackendEvent) => void) => { listeners.set(provider, cb); return Object.assign(() => {}, { ready: Promise.resolve() }); } },
-      send: async (text: string, sendOptions?: unknown) => {
-        sends.push({ provider, text, options: sendOptions });
-        const behavior = (sendOptions as { activeTurnBehavior?: string } | undefined)?.activeTurnBehavior;
-        if (behavior === "steer") return {};
-        const n = (turnCounts.get(provider) ?? 0) + 1;
-        turnCounts.set(provider, n);
-        const turnId = `${id}-${n}`;
-        listeners.get(provider)?.({ event: { type: "turn_started", turnId } });
-        pushStarted(provider, turnId);
-        return {};
-      },
-      setOptions: async () => {},
-    });
-    const agents = new Map<string, ReturnType<typeof makeAgent>>();
-    const paseo = {
-      agents: { ref: (id: string) => id === ownerId ? owner : [...agents.values()].find((a) => a.id === id) ?? { refresh: async () => null, archive: async () => {} } },
-      config: { get: async () => ({ config: {} }) },
-      providers: {
-        listModels: async () => ({ models: [{ id: "default", label: "M" }] }),
-        listModes: async () => ({ modes: [{ id: "agent", label: "Agent" }, { id: "plan", label: "Plan" }] }),
-        listControls: async () => ({ options: {} }),
-        snapshot: async () => ({ entries: [] }),
-      },
-      workspaces: { ref: () => ({ agents: { create: async ({ agentId, config }: { agentId: string; config: { provider: string; modeId?: string } }) => {
-        const agent = makeAgent(config.provider, agentId, config.modeId ?? "agent");
-        agents.set(config.provider, agent);
-        created.push({ provider: config.provider, id: agentId });
-        return agent;
-      } } }) },
-    } as unknown as PaseoApi;
-    const provider = createProvider({
-      getPaseo: () => paseo,
-      getPresets: async () => [{ id: "cheapskate", name: "Cheapskate", ...chainSettings.parse({ chain: "cursor/default" }) }],
-    });
-    const connection = await provider.connect({ versions: [PROVIDER_PROTOCOL_VERSION], capabilities: [] });
-    const events: ProviderEvent[] = [];
-    let finished = Promise.withResolvers<Extract<ProviderEvent, { type: "session.turn" } & { state: string }>>();
-    connection.onEvent((event) => {
-      events.push(event);
-      if (event.type === "session.turn" && event.state !== "started") finished.resolve(event as Extract<ProviderEvent, { type: "session.turn" } & { state: string }>);
-    });
-    await connection.send({
-      type: "session.open", requestId: "open", sessionId, history: "skip",
-      config: { cwd: home, env: { [ownerEnvKey]: ownerId }, mcpServers: {}, model: "cheapskate", mode: "agent", persist: true, settings: {}, providerOptions: {} },
-    });
-    return {
-      sends, events, connection,
-      prompt: (clientMessageId: string, text: string, delivery: "auto" | "steer" = "auto") => connection.send({
-        type: "session.prompt", sessionId,
-        prompt: { clientMessageId, delivery, input: { type: "message", content: [{ type: "text", text }] } },
-      }),
-      waitStarted: async (providerName: string) => { await waitFor(() => (started.get(providerName)?.length ?? 0) > 0); return started.get(providerName)!.shift()!; },
-      waitFor,
-      emit: (providerName: string, event: SteerBackendEvent["event"]) => { const listener = listeners.get(providerName); if (!listener) throw new Error(`no listener for ${providerName}`); listener({ event }); },
-      finished: () => finished.promise,
-      resetFinished: () => { finished = Promise.withResolvers(); },
-    };
-  };
-
-  const s = await make("session");
+  const s = await startSteerSession(t, { chain: "cursor/default", mode: "agent", home });
   try {
     await s.prompt("m1", "first");
     const turnId = await s.waitStarted("cursor/default");
@@ -2082,7 +1990,7 @@ test("stop with a held message keeps it for the next prompt and after reopen", {
     await s.connection.close();
   }
 
-  const reopened = await make("session");
+  const reopened = await startSteerSession(t, { chain: "cursor/default", mode: "agent", home });
   try {
     reopened.resetFinished();
     await reopened.prompt("m3", "third");
@@ -2129,12 +2037,12 @@ test("stop before the opening message is sent does not hold the opening text", {
   const s = await startSteerSession(t, { chain: "opencode/gpt" });
   try {
     const gate = s.holdCreate();
-    const p = s.prompt("m1", "first");
+    const prompt = s.prompt("m1", "first");
     await s.waitFor(() => s.wasCreateBlocked());
     // Interrupt while worker creation is blocked (opening message not sent).
-    await s.connection.send({ type: "session.interrupt", requestId: "interrupt", sessionId: "session" });
+    const interrupt = s.connection.send({ type: "session.interrupt", requestId: "interrupt", sessionId: "session" });
     gate.resolve();
-    await p;
+    await Promise.all([prompt, interrupt]);
     const stopped = await s.finished();
     assert.equal(stopped.state, "canceled");
     assert.equal(s.sends.length, 0, "opening message must not be sent after stop");
