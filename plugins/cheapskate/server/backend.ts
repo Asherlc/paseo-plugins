@@ -41,7 +41,7 @@ export function parseMessage(content: ProviderContent[]): Message {
 
 type BackendOutcome =
   | { state: "completed"; usage?: ProviderUsage }
-  | { state: "canceled" }
+  | { state: "canceled"; meaningful?: boolean }
   | { state: "failed"; error: ProviderError; toolActivity?: boolean };
 
 const cursorPlanNotice = "Upgrade your plan to continue";
@@ -60,7 +60,7 @@ export async function runBackend({
   timeoutMs?: number;
 }): Promise<BackendOutcome> {
   const completion = Promise.withResolvers<BackendOutcome>();
-  const cancel = () => completion.resolve({ state: "canceled" });
+  const cancel = () => completion.resolve({ state: "canceled", meaningful });
   const prefix = `${turnId}:${attemptId}:`;
   const pending = new Set<string>();
   let activeTurnId: string | undefined;
@@ -152,8 +152,9 @@ export async function runBackend({
       }
       case "turn_canceled":
         if (stoppingForTimeout) break;
-        meaningfulActivity();
-        completion.resolve({ state: "canceled" });
+        if (timer) clearTimeout(timer);
+        timer = undefined;
+        completion.resolve({ state: "canceled", meaningful });
         break;
       case "turn_failed":
         meaningfulActivity();
@@ -226,7 +227,7 @@ export async function runBackend({
   signal.addEventListener("abort", cancel, { once: true });
   try {
     await unsubscribe.ready;
-    if (signal.aborted) return { state: "canceled" };
+    if (signal.aborted) return { state: "canceled", meaningful };
     if (disconnected) return await completion.promise;
     accepting = true;
     try {
