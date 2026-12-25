@@ -46,8 +46,10 @@ type BackendOutcome =
 
 const cursorPlanNotice = "Upgrade your plan to continue";
 
+type SteerHandle = (message: Message) => Promise<boolean>;
+
 export async function runBackend({
-  agent, isCursor, sessionId, turnId, attemptId, message, signal, emit, timeoutMs,
+  agent, isCursor, sessionId, turnId, attemptId, message, signal, emit, timeoutMs, onSteer,
 }: {
   agent: PaseoAgentHandle;
   isCursor: boolean;
@@ -58,12 +60,15 @@ export async function runBackend({
   signal: AbortSignal;
   emit(event: ProviderEvent): void;
   timeoutMs?: number;
+  onSteer?: (steer: SteerHandle | undefined) => void;
 }): Promise<BackendOutcome> {
   const completion = Promise.withResolvers<BackendOutcome>();
   const cancel = () => completion.resolve({ state: "canceled" });
   const prefix = `${turnId}:${attemptId}:`;
   const pending = new Set<string>();
+  const pendingSteers = new Set<Promise<void>>();
   let activeTurnId: string | undefined;
+  let deferred: BackendOutcome | undefined;
   let started = false;
   let toolActivity = false;
   let accepting = false;
@@ -87,17 +92,61 @@ export async function runBackend({
       stoppingForTimeout = true;
       void agent.reload().then((result) => {
         if (!result) throw new Error("Paseo did not confirm that the backend stopped.");
-        completion.resolve({ state: "failed", error: {
+        // Disconnect/timeout outcomes must settle immediately; no later event can be trusted.
+        settle({ state: "failed", error: {
           message: "The backend was silent for too long. Cheapskate stopped it and will try the next backend.",
           code: "cheapskate_backend_timeout",
         }, toolActivity });
       }).catch((error: unknown) => {
-        completion.resolve({ state: "failed", error: {
+        settle({ state: "failed", error: {
           message: `The backend timed out and could not be stopped safely: ${error instanceof Error ? error.message : "stop failed"}`,
           code: "cheapskate_backend_disconnect",
         }, toolActivity });
       });
     }, timeoutMs);
+  }
+
+  let settled = false;
+  function settle(outcome: BackendOutcome) {
+    if (settled) return;
+    settled = true;
+    onSteer?.(undefined);
+    completion.resolve(outcome);
+  }
+
+  function emitUsage(usage: ProviderUsage | undefined) {
+    if (usage) emit({ type: "session.usage", sessionId, turnId, usage });
+  }
+
+  function resolveOutcome(outcome: BackendOutcome, options?: { defer?: boolean }) {
+    if (outcome.state === "canceled" && signal.aborted) {
+      settle(outcome);
+      return;
+    }
+    if (options?.defer && pendingSteers.size) {
+      deferred = outcome;
+      return;
+    }
+    deferred = undefined;
+    settle(outcome);
+  }
+
+  async function afterSteers() {
+    if (pendingSteers.size || !deferred || settled) return;
+    const outcome = deferred;
+    const turnAtRefresh = activeTurnId;
+    const refreshed = await agent.refresh().catch(() => null);
+    if (settled || signal.aborted || deferred !== outcome || activeTurnId !== turnAtRefresh) return;
+    if (!refreshed) {
+      deferred = undefined;
+      if (outcome.state === "completed") emitUsage(outcome.usage);
+      settle(outcome);
+      return;
+    }
+    if (refreshed.agent.status === "running") return;
+    deferred = undefined;
+    if (outcome.state === "completed") emitUsage(outcome.usage);
+    settle(outcome);
   }
 
   function publishText({ type, id, text }: NonNullable<typeof textItem>) {
@@ -118,7 +167,7 @@ export async function runBackend({
 
   function disconnect(message: string) {
     disconnected = true;
-    completion.resolve({ state: "failed", error: { message, code: "cheapskate_backend_disconnect" }, toolActivity });
+    settle({ state: "failed", error: { message, code: "cheapskate_backend_disconnect" }, toolActivity });
   }
 
   const unsubscribe = agent.timeline.subscribe(({ event }) => {
@@ -129,8 +178,32 @@ export async function runBackend({
     }
     if (!accepting) return;
     if (event.type === "turn_started") {
+      if (deferred?.state === "completed") emitUsage(deferred.usage);
       activeTurnId = event.turnId;
       started = true;
+      deferred = undefined;
+      checkingCursorPlanNotice = isCursor;
+      textItem = undefined;
+      onSteer?.((steerMessage) => {
+        if (!activeTurnId) return Promise.resolve(false);
+        const steer = agent.send(steerMessage.text, {
+          images: steerMessage.images,
+          attachments: steerMessage.attachments,
+          activeTurnBehavior: "steer",
+        }).then(() => true as const, (error) => {
+          const code = error && typeof error === "object" && "code" in error && typeof error.code === "string"
+            ? error.code : undefined;
+          if (code?.toLowerCase().replaceAll("-", "_") === "daemon_request_timeout") throw error;
+          return false as const;
+        });
+        const tracked = steer.then(() => {}, () => {});
+        pendingSteers.add(tracked);
+        void tracked.finally(() => {
+          pendingSteers.delete(tracked);
+          void afterSteers();
+        });
+        return steer;
+      });
       return;
     }
     if (!started || ("turnId" in event && event.turnId && activeTurnId && event.turnId !== activeTurnId)) return;
@@ -141,28 +214,28 @@ export async function runBackend({
         // Cursor sends this limit as assistant text followed by a normal completion.
         if (checkingCursorPlanNotice && textItem?.type === "assistant_message" && textItem.text.trim() === cursorPlanNotice) {
           checkingCursorPlanNotice = false;
-          completion.resolve({ state: "failed", error: { message: cursorPlanNotice, code: "usage_limit_reached" } });
+          resolveOutcome({ state: "failed", error: { message: cursorPlanNotice, code: "usage_limit_reached" } }, { defer: true });
           break;
         }
         flushCursorPlanNotice();
         const usage = event.usage;
-        if (usage) emit({ type: "session.usage", sessionId, turnId, usage });
-        completion.resolve({ state: "completed", usage });
+        if (!pendingSteers.size) emitUsage(usage);
+        resolveOutcome({ state: "completed", usage }, { defer: true });
         break;
       }
       case "turn_canceled":
         if (stoppingForTimeout) break;
         meaningfulActivity();
-        completion.resolve({ state: "canceled" });
+        resolveOutcome({ state: "canceled" }, { defer: true });
         break;
       case "turn_failed":
         meaningfulActivity();
 
         if (isCursor && event.error === "Internal error: Increase limits for faster responses You're out of usage. Switch to Auto, or increase your limit to continue.") {
-          completion.resolve({ state: "failed", error: { message: event.error, code: "usage_limit_reached" }, toolActivity });
+          resolveOutcome({ state: "failed", error: { message: event.error, code: "usage_limit_reached" }, toolActivity }, { defer: true });
           break;
         }
-        completion.resolve({ state: "failed", error: { message: event.error, code: event.code, diagnostic: event.diagnostic }, toolActivity });
+        resolveOutcome({ state: "failed", error: { message: event.error, code: event.code, diagnostic: event.diagnostic }, toolActivity }, { defer: true });
         break;
       case "permission_requested": {
         meaningfulActivity();
@@ -229,6 +302,7 @@ export async function runBackend({
     if (signal.aborted) return { state: "canceled" };
     if (disconnected) return await completion.promise;
     accepting = true;
+    onSteer?.(undefined);
     try {
       await agent.send(message.text, { images: message.images, attachments: message.attachments });
       armTimeout();
@@ -258,6 +332,7 @@ export async function runBackend({
     if (timer) clearTimeout(timer);
     signal.removeEventListener("abort", cancel);
     unsubscribe();
+    onSteer?.(undefined);
     flushCursorPlanNotice();
     for (const id of pending) {
       emit({ type: "session.permission_resolved", sessionId, permissionId: prefix + id });

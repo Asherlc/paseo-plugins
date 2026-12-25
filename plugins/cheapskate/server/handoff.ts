@@ -32,10 +32,10 @@ function entry(item: Item): Entry | undefined {
     : { role: "Assistant", text: redactHistory(text) };
 }
 
-function entries(items: Item[], current: string) {
+function entries(items: Item[], isCurrent: (clientMessageId: string | undefined) => boolean) {
   const result: Entry[] = [];
   for (const item of items) {
-    if (item.type === "user_message" && item.clientMessageId === current) continue;
+    if (item.type === "user_message" && isCurrent(item.clientMessageId)) continue;
     const converted = entry(item);
     if (converted) result.push(converted);
   }
@@ -72,7 +72,7 @@ export function rememberHandoff(archive: HandoffArchive | undefined, item: Item)
   return archive;
 }
 
-async function readTimeline(timeline: Timeline, current: string, signal: AbortSignal, capacity: number) {
+async function readTimeline(timeline: Timeline, isCurrent: (clientMessageId: string | undefined) => boolean, signal: AbortSignal, capacity: number) {
   const history = new Map<number, Entry>();
   let cursor: Page["startCursor"] = null;
   let hasOlder = false;
@@ -87,7 +87,7 @@ async function readTimeline(timeline: Timeline, current: string, signal: AbortSi
     if (page.error || page.staleCursor || (cursor && (page.reset || page.epoch !== cursor.epoch))) return;
     truncated ||= page.gap;
     for (const { seqStart, item } of page.entries.toReversed()) {
-      if ((item.type === "user_message" && item.clientMessageId === current) || history.has(seqStart)) continue;
+      if ((item.type === "user_message" && isCurrent(item.clientMessageId)) || history.has(seqStart)) continue;
       const converted = entry(item);
       if (!converted) continue;
       if (entryBytes(converted) > remaining) {
@@ -111,7 +111,7 @@ async function readTimeline(timeline: Timeline, current: string, signal: AbortSi
   return { entries: [...history].sort(([left], [right]) => left - right).map(([, item]) => item), omitted: hasOlder || truncated };
 }
 
-async function readAvailableTimeline(timeline: Timeline, current: string, signal: AbortSignal, capacity: number) {
+async function readAvailableTimeline(timeline: Timeline, isCurrent: (clientMessageId: string | undefined) => boolean, signal: AbortSignal, capacity: number) {
   if (signal.aborted) return;
   const lookup = new AbortController();
   const { promise, resolve } = Promise.withResolvers<undefined>();
@@ -122,7 +122,7 @@ async function readAvailableTimeline(timeline: Timeline, current: string, signal
   const timer = setTimeout(stop, 3000);
   signal.addEventListener("abort", stop, { once: true });
   try {
-    return await Promise.race([readTimeline(timeline, current, lookup.signal, capacity).catch(() => undefined), promise]);
+    return await Promise.race([readTimeline(timeline, isCurrent, lookup.signal, capacity).catch(() => undefined), promise]);
   } finally {
     clearTimeout(timer);
     signal.removeEventListener("abort", stop);
@@ -189,12 +189,12 @@ function buildPrompt(history: Entry[], latest: string, capacity: number, incompl
 }
 
 export async function prepareHandoff({
-  timeline, archive, recent, current, latest, window, signal, attachmentTextBytes = 0,
+  timeline, archive, recent, isCurrent, latest, window, signal, attachmentTextBytes = 0,
 }: {
   timeline?: Timeline;
   archive?: HandoffArchive;
   recent: Item[];
-  current: string;
+  isCurrent: (clientMessageId: string | undefined) => boolean;
   latest: string;
   window?: number;
   signal: AbortSignal;
@@ -206,12 +206,12 @@ export async function prepareHandoff({
     - attachmentTextBytes;
   if (capacity <= bytes(latest)) return latest;
   const saved = [
-    ...(archive?.entries.filter((value) => value.clientMessageId !== current) ?? []),
-    ...entries(recent, current),
+    ...(archive?.entries.filter((value) => !isCurrent(value.clientMessageId)) ?? []),
+    ...entries(recent, isCurrent),
   ];
   // The host can have more history than a checkpoint created before handoff
   // archiving was introduced, including after its first archive entry is saved.
-  const restored = timeline && await readAvailableTimeline(timeline, current, signal, capacity);
+  const restored = timeline && await readAvailableTimeline(timeline, isCurrent, signal, capacity);
   if (restored && restored.entries.length > saved.length) {
     const restoredText = new Set(restored.entries.map(render));
     const missing = saved.filter((value) => !restoredText.has(render(value)));

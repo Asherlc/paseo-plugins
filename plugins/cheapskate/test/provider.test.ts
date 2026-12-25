@@ -1167,3 +1167,565 @@ test("usage tallies explicit turns, misses stale snapshots, and survives a cance
     usageStore.close();
   }
 });
+
+type SteerBackendEvent = { event:
+  | { type: "turn_started" | "turn_completed" | "turn_canceled"; turnId: string }
+  | { type: "turn_failed"; turnId: string; error: string; code?: string; diagnostic?: string }
+  | { type: "subscription_restored" } };
+
+async function startSteerSession(t: TestContext, options: {
+  chain: string;
+  mode?: string;
+  mappings?: { source: string; sourceMode: string; destination: string; destinationMode: string }[];
+  timeline?: { append?: (...args: unknown[]) => Promise<void> | void; refetch?: () => Promise<unknown> };
+}) {
+  const home = await mkdtemp(join(tmpdir(), "cheapskate-steer-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(async () => {
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  });
+
+  const ownerId = "owner-steer";
+  const owner = {
+    agent: { workspaceId: "workspace", metadata: {} as Record<string, unknown> },
+    refresh: async () => owner,
+    setMetadata: async (patch: Record<string, unknown>) => { Object.assign(owner.agent.metadata, patch); },
+    timeline: { append: async () => {}, refetch: async () => ({ entries: [], hasOlder: false, startCursor: null }), ...(options.timeline ?? {}) },
+  };
+  const sends: Array<{ provider: string; text: string; options?: unknown }> = [];
+  const listeners = new Map<string, (value: SteerBackendEvent) => void>();
+  const started = new Map<string, string[]>();
+  const turnCounts = new Map<string, number>();
+  const deferredSends = new Map<string, PromiseWithResolvers<void>>();
+  const sendGates = new Map<string, PromiseWithResolvers<void>>();
+  const steerFailures = new Map<string, Error>();
+  const created: Array<{ provider: string; id: string }> = [];
+  const archived: string[] = [];
+  let createGate: PromiseWithResolvers<void> | undefined;
+  let createBlocked = false;
+
+  const waitFor = async (predicate: () => boolean) => {
+    const deadline = Date.now() + 4000;
+    while (!predicate()) {
+      if (t.signal.aborted) throw new Error("test aborted");
+      if (Date.now() > deadline) throw new Error("waitFor timeout");
+      await new Promise<void>((r) => setTimeout(r, 0));
+    }
+  };
+  const pushStarted = (provider: string, turnId: string) => {
+    const queue = started.get(provider) ?? [];
+    queue.push(turnId);
+    started.set(provider, queue);
+  };
+
+  const makeAgent = (provider: string, id: string, modeId: string) => {
+    const agent = {
+      id,
+      runtimeInfo: { modeId, sessionId: `ses_${provider.replaceAll("/", "_")}` },
+      options: {} as Record<string, unknown>,
+      controls: [] as unknown[],
+      lastUsage: undefined as unknown,
+      refresh: async () => ({ agent: { status: "idle", runtimeInfo: { sessionId: `ses_${provider.replaceAll("/", "_")}` }, cwd: home } }),
+      archive: async () => { archived.push(id); },
+      timeline: { subscribe: (cb: (value: SteerBackendEvent) => void) => { listeners.set(provider, cb); return Object.assign(() => {}, { ready: Promise.resolve() }); } },
+      send: async (text: string, sendOptions?: unknown) => {
+        const gate = sendGates.get(provider);
+        if (gate) { sendGates.delete(provider); await gate.promise; }
+        sends.push({ provider, text, options: sendOptions });
+        const behavior = (sendOptions as { activeTurnBehavior?: string } | undefined)?.activeTurnBehavior;
+        if (behavior === "steer") {
+          const deferred = deferredSends.get(provider);
+          if (deferred) { deferredSends.delete(provider); await deferred.promise; }
+          const failure = steerFailures.get(provider);
+          if (failure) { steerFailures.delete(provider); throw failure; }
+          return {};
+        }
+        const n = (turnCounts.get(provider) ?? 0) + 1;
+        turnCounts.set(provider, n);
+        const turnId = `${id}-${n}`;
+        listeners.get(provider)?.({ event: { type: "turn_started", turnId } });
+        pushStarted(provider, turnId);
+        return {};
+      },
+      setOptions: async (patch: Record<string, unknown>) => { Object.assign(agent.options, patch); },
+    };
+    return agent;
+  };
+
+  const agents = new Map<string, ReturnType<typeof makeAgent>>();
+  const paseo = {
+    agents: { ref: (id: string) => id === ownerId ? owner : [...agents.values()].find((a) => a.id === id) ?? { refresh: async () => null, archive: async () => {} } },
+    config: { get: async () => ({ config: {} }) },
+    providers: {
+      listModels: async () => ({ models: [{ id: "default", label: "M" }, { id: "gpt", label: "M" }, { id: "local", label: "M" }, { id: "backup", label: "M" }] }),
+      listModes: async (provider: string) => ({ modes: provider === "cursor" ? [{ id: "agent", label: "Agent" }, { id: "plan", label: "Plan" }] : [{ id: "build", label: "Build" }, { id: "auto", label: "Auto" }] }),
+      listControls: async () => ({ options: {} }),
+      snapshot: async () => ({ entries: [] }),
+    },
+    workspaces: { ref: () => ({ agents: { create: async ({ agentId, config }: { agentId: string; config: { provider: string; modeId?: string } }) => {
+      if (createGate) { const gate = createGate; createGate = undefined; createBlocked = true; await gate.promise; createBlocked = false; }
+      const agent = makeAgent(config.provider, agentId, config.modeId ?? "build");
+      agents.set(config.provider, agent);
+      created.push({ provider: config.provider, id: agentId });
+      return agent;
+    } } }) },
+  } as unknown as PaseoApi;
+
+  const provider = createProvider({
+    getPaseo: () => paseo,
+    getPresets: async () => [{ id: "cheapskate", name: "Cheapskate", ...chainSettings.parse({ chain: options.chain, ...(options.mappings ? { mappings: options.mappings } : {}) }) }],
+  });
+  const connection = await provider.connect({ versions: [PROVIDER_PROTOCOL_VERSION], capabilities: [] });
+  const events: ProviderEvent[] = [];
+  let finished = Promise.withResolvers<Extract<ProviderEvent, { type: "session.turn" } & { state: string }>>();
+  connection.onEvent((event) => {
+    events.push(event);
+    if (event.type === "session.turn" && event.state !== "started") finished.resolve(event as Extract<ProviderEvent, { type: "session.turn" } & { state: string }>);
+  });
+  await connection.send({
+    type: "session.open", requestId: "open", sessionId: "session", history: "skip",
+    config: { cwd: home, env: { [ownerEnvKey]: ownerId }, mcpServers: {}, model: "cheapskate", mode: options.mode ?? "build", persist: true, settings: {}, providerOptions: {} },
+  });
+
+  const waitStarted = async (providerName: string) => {
+    await waitFor(() => (started.get(providerName)?.length ?? 0) > 0);
+    return started.get(providerName)!.shift()!;
+  };
+  const emit = (providerName: string, event: SteerBackendEvent["event"]) => {
+    const listener = listeners.get(providerName);
+    if (!listener) throw new Error(`no listener for ${providerName}`);
+    listener({ event });
+  };
+
+  return {
+    home, ownerId, sends, events, connection, created, archived, paseo,
+    prompt: (clientMessageId: string, text: string, delivery: "auto" | "steer" = "auto") => connection.send({
+      type: "session.prompt", sessionId: "session",
+      prompt: { clientMessageId, delivery, input: { type: "message", content: [{ type: "text", text }] } },
+    }),
+    waitStarted,
+    waitFor,
+    emit,
+    deferSteer: (providerName: string) => { const d = Promise.withResolvers<void>(); deferredSends.set(providerName, d); return d; },
+    holdCreate: () => { const d = Promise.withResolvers<void>(); createGate = d; createBlocked = false; return d; },
+    wasCreateBlocked: () => createBlocked,
+    holdNextSend: (providerName: string) => { const d = Promise.withResolvers<void>(); sendGates.set(providerName, d); return d; },
+    failSteer: (providerName: string, error: Error) => { steerFailures.set(providerName, error); },
+    finished: () => finished.promise,
+    resetFinished: () => { finished = Promise.withResolvers(); },
+  };
+}
+
+test("an OpenCode steer reaches the running agent and completes once", { timeout: 5000 }, async (t) => {
+  const s = await startSteerSession(t, { chain: "opencode/gpt" });
+  try {
+    await s.prompt("m1", "first");
+    const backendTurnId = await s.waitStarted("opencode/gpt");
+    const promptResult = s.events.find((event): event is Extract<ProviderEvent, { type: "session.prompt_result" }> =>
+      event.type === "session.prompt_result" && event.clientMessageId === "m1");
+    assert.ok(promptResult && promptResult.result.type === "turn");
+    const turnId = promptResult.result.type === "turn" ? promptResult.result.turnId : "";
+    await s.prompt("m2", "second", "steer");
+    await s.waitFor(() => s.sends.length >= 2);
+    assert.equal(s.sends[1]?.text, "second");
+    assert.deepEqual((s.sends[1]?.options as { activeTurnBehavior?: string })?.activeTurnBehavior, "steer");
+    const steerResult = s.events.find((event) => event.type === "session.prompt_result" && event.clientMessageId === "m2");
+    assert.deepEqual(steerResult && "result" in steerResult ? steerResult.result : undefined, { type: "steer", turnId });
+    s.emit("opencode/gpt", { type: "turn_completed", turnId: backendTurnId });
+    const outcome = await s.finished();
+    assert.equal(outcome.state, "completed");
+    assert.equal(s.sends.length, 2, "steered message must not be resent at end");
+    assert.equal(s.events.filter((event) => event.type === "session.turn" && event.state === "completed").length, 1);
+  } finally {
+    await s.connection.close();
+  }
+});
+
+test("a non-steerable backend holds mid-turn messages and sends them in order as one follow-up", { timeout: 5000 }, async (t) => {
+  const s = await startSteerSession(t, { chain: "cursor/default", mode: "agent" });
+  try {
+    await s.prompt("m1", "first");
+    const turnId = await s.waitStarted("cursor/default");
+    await s.prompt("m2", "second", "steer");
+    await s.prompt("m3", "third", "steer");
+    await s.waitFor(() => s.events.some((event) => event.type === "session.notice" && "notice" in event && event.notice.title.includes("when it finishes")));
+    assert.deepEqual(s.sends.map((send) => send.text), ["first"], "held messages must not be sent while Cursor runs");
+    s.emit("cursor/default", { type: "turn_completed", turnId });
+    const turnId2 = await s.waitStarted("cursor/default");
+    assert.deepEqual(s.sends.map((send) => send.text), ["first", "second\n\nthird"]);
+    s.emit("cursor/default", { type: "turn_completed", turnId: turnId2 });
+    const outcome = await s.finished();
+    assert.equal(outcome.state, "completed");
+    assert.equal(s.events.filter((event) => event.type === "session.turn" && event.state === "completed").length, 1);
+  } finally {
+    await s.connection.close();
+  }
+});
+
+test("Stop during a running prompt with no steered messages leaves held empty and does not repeat stopped text", { timeout: 5000 }, async (t) => {
+  const s = await startSteerSession(t, { chain: "opencode/gpt" });
+  try {
+    await s.prompt("m1", "first");
+    await s.waitStarted("opencode/gpt");
+    await s.connection.send({ type: "session.interrupt", requestId: "interrupt", sessionId: "session" });
+    const stopped = await s.finished();
+    assert.equal(stopped.state, "canceled");
+    s.resetFinished();
+    await s.prompt("m2", "second");
+    const turnId2 = await s.waitStarted("opencode/gpt");
+    const secondSend = s.sends.find((send) => send.text.includes("second"));
+    assert.ok(secondSend);
+    const latest = secondSend.text.includes("Latest user message:") ? secondSend.text.split("Latest user message:").at(-1)! : secondSend.text;
+    assert.equal(latest.includes("first"), false, "stopped prompt text must not be repeated in next prompt latest-message part");
+    assert.equal(s.sends.filter((send) => send.text === "first").length, 1);
+    s.emit("opencode/gpt", { type: "turn_completed", turnId: turnId2 });
+    assert.equal((await s.finished()).state, "completed");
+  } finally {
+    await s.connection.close();
+  }
+});
+
+test("a disconnect while a steer send is pending settles the turn", { timeout: 5000 }, async (t) => {
+  const s = await startSteerSession(t, { chain: "opencode/gpt" });
+  try {
+    await s.prompt("m1", "first");
+    await s.waitStarted("opencode/gpt");
+    const deferred = s.deferSteer("opencode/gpt");
+    const steer = s.prompt("m2", "second", "steer");
+    await s.waitFor(() => s.sends.length >= 2);
+    s.emit("opencode/gpt", { type: "subscription_restored" });
+    deferred.resolve();
+    await steer;
+    const outcome = await s.finished();
+    assert.equal(outcome.state, "failed");
+    if (outcome.state === "failed") {
+      assert.match(outcome.error?.message ?? "", /lost the backend timeline|delivery could not be confirmed|before delivery/i);
+    }
+  } finally {
+    await s.connection.close();
+  }
+});
+
+test("fallback after held steer keeps instruction once and excludes it from transcript", { timeout: 5000 }, async (t) => {
+  const s = await startSteerSession(t, {
+    chain: "cursor/default\nopencode/gpt",
+    mode: "agent",
+    mappings: [{ source: "cursor", sourceMode: "agent", destination: "opencode", destinationMode: "build" }],
+  });
+  try {
+    await s.prompt("m1", "first");
+    const cursorTurn = await s.waitStarted("cursor/default");
+    await s.prompt("m2", "held", "steer");
+    await s.waitFor(() => s.events.some((event) => event.type === "session.notice" && "notice" in event && event.notice.title.includes("when it finishes")));
+    s.emit("cursor/default", { type: "turn_failed", turnId: cursorTurn, error: "Rate limited", code: "429" });
+    const backupTurn = await s.waitStarted("opencode/gpt");
+    const backupSend = [...s.sends].reverse().find((send) => send.provider === "opencode/gpt");
+    assert.ok(backupSend);
+    const text = backupSend.text;
+    const latest = text.includes("Latest user message:") ? text.split("Latest user message:").at(-1)! : text;
+    assert.equal(latest.match(/first/g)?.length, 1);
+    assert.equal(latest.match(/held/g)?.length, 1);
+    assert.match(latest, /first[\s\S]*held/);
+    const transcript = text.includes("<recent_conversation>") ? text.split("<recent_conversation>")[1]?.split("</recent_conversation>")[0] ?? "" : "";
+    assert.equal(transcript.includes("held"), false);
+    s.emit("opencode/gpt", { type: "turn_completed", turnId: backupTurn });
+    assert.equal((await s.finished()).state, "completed");
+  } finally {
+    await s.connection.close();
+  }
+});
+
+test("fallback after delivered steer does not duplicate the steered instruction", { timeout: 5000 }, async (t) => {
+  const s = await startSteerSession(t, { chain: "opencode/local\nopencode/backup" });
+  try {
+    await s.prompt("m1", "first");
+    const localTurn = await s.waitStarted("opencode/local");
+    await s.prompt("m2", "steered", "steer");
+    await s.waitFor(() => s.sends.length >= 2);
+    s.emit("opencode/local", { type: "turn_failed", turnId: localTurn, error: "Rate limited", code: "429" });
+    const backupTurn = await s.waitStarted("opencode/backup");
+    const backupSend = [...s.sends].reverse().find((send) => send.provider === "opencode/backup");
+    assert.ok(backupSend);
+    const text = backupSend.text;
+    const latest = text.includes("Latest user message:") ? text.split("Latest user message:").at(-1)! : text;
+    assert.equal(latest.match(/first/g)?.length, 1);
+    assert.equal(latest.match(/steered/g)?.length, 1);
+    assert.match(latest, /first[\s\S]*steered/);
+    const transcript = text.includes("<recent_conversation>") ? text.split("<recent_conversation>")[1]?.split("</recent_conversation>")[0] ?? "" : "";
+    assert.equal(transcript.includes("steered"), false);
+    s.emit("opencode/backup", { type: "turn_completed", turnId: backupTurn });
+    assert.equal((await s.finished()).state, "completed");
+  } finally {
+    await s.connection.close();
+  }
+});
+
+test("a definite steer failure falls back to holding the message", { timeout: 5000 }, async (t) => {
+  const s = await startSteerSession(t, { chain: "opencode/gpt" });
+  try {
+    await s.prompt("m1", "first");
+    const turnId = await s.waitStarted("opencode/gpt");
+    s.failSteer("opencode/gpt", new Error("nope"));
+    await s.prompt("m2", "second", "steer");
+    await s.waitFor(() => s.sends.length >= 3 && s.events.some((event) => event.type === "session.notice" && "notice" in event && event.notice.title.includes("when it finishes")));
+    assert.deepEqual(s.sends.map((send) => send.text), ["first", "second", "second"]);
+    assert.equal((s.sends[1]?.options as { activeTurnBehavior?: string } | undefined)?.activeTurnBehavior, "steer");
+    assert.notEqual((s.sends[2]?.options as { activeTurnBehavior?: string } | undefined)?.activeTurnBehavior, "steer");
+    s.emit("opencode/gpt", { type: "turn_completed", turnId });
+    const turnId2 = await s.waitStarted("opencode/gpt");
+    s.emit("opencode/gpt", { type: "turn_completed", turnId: turnId2 });
+    assert.equal((await s.finished()).state, "completed");
+  } finally {
+    await s.connection.close();
+  }
+});
+
+test("stop with a held message keeps it for the next prompt and after reopen", { timeout: 5000 }, async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "cheapskate-reopen-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = home;
+  t.after(async () => {
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  });
+
+  const ownerId = "owner-reopen";
+  const make = async (sessionId: string) => {
+    const owner = {
+      agent: { workspaceId: "workspace", metadata: {} as Record<string, unknown> },
+      refresh: async () => owner,
+      setMetadata: async () => {},
+      timeline: { append: async () => {}, refetch: async () => ({ entries: [], hasOlder: false, startCursor: null }) },
+    };
+    const sends: Array<{ provider: string; text: string; options?: unknown }> = [];
+    const listeners = new Map<string, (value: SteerBackendEvent) => void>();
+    const started = new Map<string, string[]>();
+    const turnCounts = new Map<string, number>();
+    const created: Array<{ provider: string; id: string }> = [];
+    const waitFor = async (predicate: () => boolean) => {
+      while (!predicate()) {
+        if (t.signal.aborted) throw new Error("test aborted");
+        await new Promise<void>((r) => setTimeout(r, 0));
+      }
+    };
+    const pushStarted = (provider: string, turnId: string) => {
+      const queue = started.get(provider) ?? [];
+      queue.push(turnId);
+      started.set(provider, queue);
+    };
+    const makeAgent = (provider: string, id: string, modeId: string) => ({
+      id,
+      runtimeInfo: { modeId, sessionId: `ses_${provider.replaceAll("/", "_")}` },
+      options: {} as Record<string, unknown>,
+      controls: [] as unknown[],
+      lastUsage: undefined as unknown,
+      refresh: async () => ({ agent: { status: "idle", runtimeInfo: { sessionId: `ses_${provider.replaceAll("/", "_")}` }, cwd: home } }),
+      archive: async () => {},
+      timeline: { subscribe: (cb: (value: SteerBackendEvent) => void) => { listeners.set(provider, cb); return Object.assign(() => {}, { ready: Promise.resolve() }); } },
+      send: async (text: string, sendOptions?: unknown) => {
+        sends.push({ provider, text, options: sendOptions });
+        const behavior = (sendOptions as { activeTurnBehavior?: string } | undefined)?.activeTurnBehavior;
+        if (behavior === "steer") return {};
+        const n = (turnCounts.get(provider) ?? 0) + 1;
+        turnCounts.set(provider, n);
+        const turnId = `${id}-${n}`;
+        listeners.get(provider)?.({ event: { type: "turn_started", turnId } });
+        pushStarted(provider, turnId);
+        return {};
+      },
+      setOptions: async () => {},
+    });
+    const agents = new Map<string, ReturnType<typeof makeAgent>>();
+    const paseo = {
+      agents: { ref: (id: string) => id === ownerId ? owner : [...agents.values()].find((a) => a.id === id) ?? { refresh: async () => null, archive: async () => {} } },
+      config: { get: async () => ({ config: {} }) },
+      providers: {
+        listModels: async () => ({ models: [{ id: "default", label: "M" }] }),
+        listModes: async () => ({ modes: [{ id: "agent", label: "Agent" }, { id: "plan", label: "Plan" }] }),
+        listControls: async () => ({ options: {} }),
+        snapshot: async () => ({ entries: [] }),
+      },
+      workspaces: { ref: () => ({ agents: { create: async ({ agentId, config }: { agentId: string; config: { provider: string; modeId?: string } }) => {
+        const agent = makeAgent(config.provider, agentId, config.modeId ?? "agent");
+        agents.set(config.provider, agent);
+        created.push({ provider: config.provider, id: agentId });
+        return agent;
+      } } }) },
+    } as unknown as PaseoApi;
+    const provider = createProvider({
+      getPaseo: () => paseo,
+      getPresets: async () => [{ id: "cheapskate", name: "Cheapskate", ...chainSettings.parse({ chain: "cursor/default" }) }],
+    });
+    const connection = await provider.connect({ versions: [PROVIDER_PROTOCOL_VERSION], capabilities: [] });
+    const events: ProviderEvent[] = [];
+    let finished = Promise.withResolvers<Extract<ProviderEvent, { type: "session.turn" } & { state: string }>>();
+    connection.onEvent((event) => {
+      events.push(event);
+      if (event.type === "session.turn" && event.state !== "started") finished.resolve(event as Extract<ProviderEvent, { type: "session.turn" } & { state: string }>);
+    });
+    await connection.send({
+      type: "session.open", requestId: "open", sessionId, history: "skip",
+      config: { cwd: home, env: { [ownerEnvKey]: ownerId }, mcpServers: {}, model: "cheapskate", mode: "agent", persist: true, settings: {}, providerOptions: {} },
+    });
+    return {
+      sends, events, connection,
+      prompt: (clientMessageId: string, text: string, delivery: "auto" | "steer" = "auto") => connection.send({
+        type: "session.prompt", sessionId,
+        prompt: { clientMessageId, delivery, input: { type: "message", content: [{ type: "text", text }] } },
+      }),
+      waitStarted: async (providerName: string) => { await waitFor(() => (started.get(providerName)?.length ?? 0) > 0); return started.get(providerName)!.shift()!; },
+      waitFor,
+      emit: (providerName: string, event: SteerBackendEvent["event"]) => { const listener = listeners.get(providerName); if (!listener) throw new Error(`no listener for ${providerName}`); listener({ event }); },
+      finished: () => finished.promise,
+      resetFinished: () => { finished = Promise.withResolvers(); },
+    };
+  };
+
+  const s = await make("session");
+  try {
+    await s.prompt("m1", "first");
+    const turnId = await s.waitStarted("cursor/default");
+    await s.prompt("m2", "held", "steer");
+    await s.waitFor(() => s.events.some((event) => event.type === "session.notice" && "notice" in event && event.notice.title.includes("when it finishes")));
+    await s.connection.send({ type: "session.interrupt", requestId: "interrupt", sessionId: "session" });
+    s.emit("cursor/default", { type: "turn_canceled", turnId });
+    const stopped = await s.finished();
+    assert.equal(stopped.state, "canceled");
+    assert.deepEqual(s.sends.map((send) => send.text), ["first"]);
+    await s.connection.send({ type: "session.close", requestId: "close", sessionId: "session" });
+  } finally {
+    await s.connection.close();
+  }
+
+  const reopened = await make("session");
+  try {
+    reopened.resetFinished();
+    await reopened.prompt("m3", "third");
+    const turnId2 = await reopened.waitStarted("cursor/default");
+    const second = reopened.sends.at(-1)?.text ?? "";
+    const latest = second.includes("Latest user message:") ? second.split("Latest user message:").at(-1)! : second;
+    assert.match(latest, /held[\s\S]*third/);
+    assert.equal(latest.match(/held/g)?.length, 1);
+    reopened.emit("cursor/default", { type: "turn_completed", turnId: turnId2 });
+    assert.equal((await reopened.finished()).state, "completed");
+  } finally {
+    await reopened.connection.close();
+  }
+});
+
+test("a steer arriving while finish awaits is sent and the turn stays open", { timeout: 5000 }, async (t) => {
+  const appendGate = Promise.withResolvers<void>();
+  let appendCalls = 0;
+  const s = await startSteerSession(t, {
+    chain: "opencode/gpt",
+    timeline: { append: async () => { appendCalls++; await appendGate.promise; } },
+  });
+  try {
+    await s.prompt("m1", "first");
+    const turnId = await s.waitStarted("opencode/gpt");
+    s.emit("opencode/gpt", { type: "turn_completed", turnId });
+    await s.waitFor(() => appendCalls > 0);
+    await s.prompt("m2", "late", "steer");
+    assert.equal(s.sends.filter((send) => send.text === "late").length, 0);
+    assert.equal(s.events.some((event) => event.type === "session.turn" && event.state !== "started"), false);
+    appendGate.resolve();
+    const turnId2 = await s.waitStarted("opencode/gpt");
+    s.emit("opencode/gpt", { type: "turn_completed", turnId: turnId2 });
+    const outcome = await s.finished();
+    assert.equal(outcome.state, "completed");
+    assert.deepEqual(s.sends.map((send) => send.text), ["first", "late"]);
+  } finally {
+    appendGate.resolve();
+    await s.connection.close();
+  }
+});
+
+test("stop before the opening message is sent does not hold the opening text", { timeout: 5000 }, async (t) => {
+  const s = await startSteerSession(t, { chain: "opencode/gpt" });
+  try {
+    const gate = s.holdCreate();
+    const p = s.prompt("m1", "first");
+    await s.waitFor(() => s.wasCreateBlocked());
+    // Interrupt while worker creation is blocked (opening message not sent).
+    await s.connection.send({ type: "session.interrupt", requestId: "interrupt", sessionId: "session" });
+    gate.resolve();
+    await p;
+    const stopped = await s.finished();
+    assert.equal(stopped.state, "canceled");
+    assert.equal(s.sends.length, 0, "opening message must not be sent after stop");
+    await s.waitFor(() => s.created.length === 1);
+    await s.waitFor(() => s.archived.includes(s.created[0]!.id));
+
+    s.resetFinished();
+    await s.prompt("m2", "second");
+    const turnId2 = await s.waitStarted("opencode/gpt");
+    const second = s.sends.at(-1)?.text ?? "";
+    const latest = second.includes("Latest user message:") ? second.split("Latest user message:").at(-1)! : second;
+    assert.equal(latest.includes("first"), false);
+    s.emit("opencode/gpt", { type: "turn_completed", turnId: turnId2 });
+    assert.equal((await s.finished()).state, "completed");
+  } finally {
+    await s.connection.close();
+  }
+});
+
+test("backend completes while a steer send is pending: refresh says idle settles once", { timeout: 5000 }, async (t) => {
+  const s = await startSteerSession(t, { chain: "opencode/gpt" });
+  try {
+    await s.prompt("m1", "first");
+    const turnId = await s.waitStarted("opencode/gpt");
+    const deferred = s.deferSteer("opencode/gpt");
+    await s.prompt("m2", "second", "steer");
+    await s.waitFor(() => s.sends.length >= 2);
+    s.emit("opencode/gpt", { type: "turn_completed", turnId });
+    deferred.resolve();
+    const outcome = await s.finished();
+    assert.equal(outcome.state, "completed");
+    assert.equal(s.events.filter((event) => event.type === "session.turn" && event.state === "completed").length, 1);
+  } finally {
+    await s.connection.close();
+  }
+});
+
+test("backend completes while a steer send is pending: new turn_started keeps turn open", { timeout: 5000 }, async (t) => {
+  const s = await startSteerSession(t, { chain: "opencode/gpt" });
+  try {
+    await s.prompt("m1", "first");
+    const turnId = await s.waitStarted("opencode/gpt");
+    const deferred = s.deferSteer("opencode/gpt");
+    await s.prompt("m2", "second", "steer");
+    await s.waitFor(() => s.sends.length >= 2);
+    // Backend reports completed for first turn while steer send is pending.
+    s.emit("opencode/gpt", { type: "turn_completed", turnId });
+    // New turn starts before the pending steer resolves.
+    s.emit("opencode/gpt", { type: "turn_started", turnId: `${s.created[0]!.id}-2` });
+    deferred.resolve();
+    await s.waitFor(() => s.sends.filter((send) => (send.options as { activeTurnBehavior?: string } | undefined)?.activeTurnBehavior === "steer").length === 1);
+    let settled = false;
+    void s.finished().then(() => { settled = true; });
+    await new Promise<void>((r) => setTimeout(r, 0));
+    assert.equal(settled, false, "turn must stay open for the new active turn");
+    s.emit("opencode/gpt", { type: "turn_completed", turnId: `${s.created[0]!.id}-2` });
+    const outcome = await s.finished();
+    assert.equal(outcome.state, "completed");
+  } finally {
+    await s.connection.close();
+  }
+});
+
+test("steer with no running turn is rejected", { timeout: 5000 }, async (t) => {
+  const s = await startSteerSession(t, { chain: "opencode/gpt" });
+  try {
+    await s.prompt("m1", "hi", "steer");
+    const result = s.events.find((event): event is Extract<ProviderEvent, { type: "session.prompt_result" }> =>
+      event.type === "session.prompt_result" && event.clientMessageId === "m1");
+    assert.ok(result && result.result.type === "failed");
+    if (result?.result.type === "failed") assert.match(result.result.error.message, /running/);
+  } finally {
+    await s.connection.close();
+  }
+});

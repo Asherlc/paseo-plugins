@@ -19,8 +19,8 @@ import {
 import { billingDecision, defaultModel, eligibleBackends, parseChain, primarySelection, providerId, type Preset } from "../shared/settings.ts";
 import { activeRoute, activeRouteKey, handledPrimaryKey, primaryRequestKey, quotaResetsKey, type RouteChange } from "../shared/route-status.ts";
 import { receiptKind, receiptSchema, type Receipt, type RouteStep } from "../shared/receipt.ts";
-import { parseMessage, runBackend, type PaseoApi } from "./backend.ts";
-import { createCheckpoint, type Checkpoint } from "./checkpoint.ts";
+import { parseMessage, runBackend, type Message, type PaseoApi } from "./backend.ts";
+import { createCheckpoint, type Checkpoint, type HeldPrompt } from "./checkpoint.ts";
 import { closestThinking, isOpenCodeBuildMode, readControls, resolveBackendPermissions, UnlistedModelError, type BackendControls, type Options } from "./controls.ts";
 import type { UsageStore } from "./usage.ts";
 import { prepareHandoff, rememberHandoff } from "./handoff.ts";
@@ -118,8 +118,24 @@ async function catalog(presets: Preset[], paseo?: PaseoApi, cwd?: string): Promi
 
 type Selection = { mode?: string; thinking?: string; options: Options };
 
-const supported = ["prompt.message", "prompt.image", "permission", "permission.tool_policy", "session.configure", "session.persistence"];
+const supported = ["prompt.message", "prompt.image", "prompt.steer", "permission", "permission.tool_policy", "session.configure", "session.persistence"];
 const historyLimit = 300;
+const steerableFamilies = new Set(["claude", "codex", "opencode"]);
+
+function steerableBackend(backend: BackendControls) {
+  return steerableFamilies.has(backend.family);
+}
+
+function mergeMessages(messages: Message[]): Message {
+  const text = messages.map(({ text }) => text).filter(Boolean).join("\n\n");
+  const images = messages.flatMap(({ images }) => images ?? []);
+  const attachments = messages.flatMap(({ attachments }) => attachments ?? []);
+  return {
+    text,
+    images: images.length ? images : undefined,
+    attachments: attachments.length ? attachments : undefined,
+  };
+}
 
 type Dependencies = {
   getPresets(): Promise<Preset[]>;
@@ -311,9 +327,11 @@ export function createProvider(dependencies: Dependencies): ProviderRegistration
   };
 }
 
+type TurnPrompt = { clientMessageId: string; message: Message; delivered: boolean };
+
 type Turn = {
   id: string;
-  clientMessageId: string;
+  prompts: TurnPrompt[];
   stop: AbortController;
   done: Promise<void>;
   attemptId?: string;
@@ -322,6 +340,7 @@ type Turn = {
     applyMode(mode: string): Promise<void>;
     applyAutoAccept(value: boolean): Promise<void>;
     pendingChange?: Promise<void>;
+    steer?: (message: Message) => Promise<boolean>;
   };
   billing?: { id: string; resolve(allowed: boolean): void };
   receipt: Omit<Receipt, "state">;
@@ -532,14 +551,105 @@ class Session {
     this.emit({ type: "timeline.item", sessionId: this.id, item });
   }
 
+  private isCurrentPrompt = (clientMessageId: string | undefined) => {
+    if (!clientMessageId) return false;
+    return this.turn?.prompts.some((prompt) => prompt.clientMessageId === clientMessageId) ?? false;
+  };
+
+  private heldPromptNotice(backend?: BackendControls) {
+    const who = backend ? `${backend.label} can't take messages mid-turn.` : "Cheapskate can't take messages mid-turn yet.";
+    return {
+      id: `held:${randomUUID()}`,
+      severity: "info" as const,
+      title: `${who} Cheapskate will send yours when it finishes.`,
+    };
+  }
+
+  private steerQueue: Promise<void> = Promise.resolve();
+  private heldNoticeTurnId?: string;
+
+  private emitHeldNotice(turn: Turn, backend: BackendControls) {
+    if (this.heldNoticeTurnId === turn.id) return;
+    this.heldNoticeTurnId = turn.id;
+    this.emit({ type: "session.notice", sessionId: this.id, notice: this.heldPromptNotice(backend) });
+  }
+
+  private async deliverSteer(turn: Turn, prompt: TurnPrompt) {
+    const run = async () => {
+      if (prompt.delivered || turn.stop.signal.aborted || this.turn !== turn) return;
+      const active = turn.activeBackend;
+      if (!active) return;
+      if (!steerableBackend(active.controls)) {
+        this.emitHeldNotice(turn, active.controls);
+        return;
+      }
+      if (!active.steer) return;
+      // Don't steer while an earlier prompt is still held.
+      const firstUndelivered = turn.prompts.find((entry) => !entry.delivered);
+      if (firstUndelivered && firstUndelivered !== prompt) return;
+      prompt.delivered = true;
+      try {
+        const accepted = await active.steer(prompt.message);
+        if (!accepted) {
+          prompt.delivered = false;
+          this.emitHeldNotice(turn, active.controls);
+        }
+      } catch (error) {
+        const code = error && typeof error === "object" && "code" in error && typeof error.code === "string"
+          ? error.code.toLowerCase().replaceAll("-", "_") : undefined;
+        if (code === "daemon_request_timeout") {
+          this.emit({ type: "session.notice", sessionId: this.id, notice: {
+            id: `steer-uncertain:${prompt.clientMessageId}`, severity: "warning",
+            title: "Cheapskate could not confirm whether the running backend received your instruction.",
+          } });
+          return;
+        }
+        prompt.delivered = false;
+        this.emitHeldNotice(turn, active.controls);
+      }
+    };
+    this.steerQueue = this.steerQueue.then(run, run);
+    await this.steerQueue;
+  }
+
+  private drainSteers(turn: Turn) {
+    for (const prompt of turn.prompts) {
+      if (prompt.delivered) continue;
+      void this.deliverSteer(turn, prompt);
+      const active = turn.activeBackend;
+      if (!active?.steer || !steerableBackend(active.controls)) return;
+    }
+  }
+
   prompt(prompt: ProviderPrompt) {
-    if (this.turn || this.configuring) throw new Error("Cheapskate is still handling the previous operation.");
-    if (prompt.input.type !== "message" || prompt.delivery === "steer") {
+    if (prompt.input.type !== "message") {
       throw new Error("Cheapskate supports regular messages.");
     }
     const message = parseMessage(prompt.input.content);
+
+    if (prompt.delivery === "steer") {
+      const turn = this.turn;
+      if (!turn || turn.stop.signal.aborted) {
+        throw new Error("Cheapskate can only steer a message while a turn is running.");
+      }
+      this.record({ type: "user_message", id: `user:${turn.id}:steer:${prompt.clientMessageId}`, text: message.text, clientMessageId: prompt.clientMessageId });
+      const queued: TurnPrompt = { clientMessageId: prompt.clientMessageId, message, delivered: false };
+      turn.prompts.push(queued);
+      this.emit({
+        type: "session.prompt_result", sessionId: this.id, clientMessageId: prompt.clientMessageId,
+        result: { type: "steer", turnId: turn.id },
+      });
+      void this.deliverSteer(turn, queued);
+      return;
+    }
+
+    if (this.turn || this.configuring) throw new Error("Cheapskate is still handling the previous operation.");
     const turnId = randomUUID();
     const stop = new AbortController();
+    const held = this.state.held ?? [];
+    this.state.held = undefined;
+    const prompts = [...held.map(({ clientMessageId, message }) => ({ clientMessageId, message, delivered: false })),
+      { clientMessageId: prompt.clientMessageId, message, delivered: false }];
     this.record({ type: "user_message", id: `user:${turnId}`, text: message.text, clientMessageId: prompt.clientMessageId });
     this.emit({
       type: "session.prompt_result", sessionId: this.id, clientMessageId: prompt.clientMessageId,
@@ -548,18 +658,33 @@ class Session {
     this.emit({ type: "session.turn", sessionId: this.id, turnId, state: "started" });
 
     const turn: Turn = {
-      id: turnId, clientMessageId: prompt.clientMessageId, stop, done: Promise.resolve(),
+      id: turnId, prompts, stop, done: Promise.resolve(),
       receipt: { chain: this.models.find(({ id }) => id === this.modelId)?.label ?? this.modelId, steps: [], omitted: 0 },
     };
     this.turn = turn;
-    turn.done = this.run(turn, message).then(
+    turn.done = this.runTurn(turn).then(
       (state) => this.finish(turn, state),
       (error) => this.finish(turn, "failed", toError(error)),
     );
   }
 
+  private async runTurn(turn: Turn): Promise<"completed" | "canceled"> {
+    for (;;) {
+      if (turn.stop.signal.aborted) return "canceled";
+      const hasPending = turn.prompts.some((prompt) => !prompt.delivered);
+      if (!hasPending) return "completed";
+      const state = await this.run(turn);
+      if (state === "canceled" || turn.stop.signal.aborted) return "canceled";
+      if (!turn.prompts.some((prompt) => !prompt.delivered)) return state;
+    }
+  }
+
   private async finish(turn: Turn, state: "completed" | "canceled" | "failed", error?: ProviderError) {
     if (error) this.record({ type: "error", id: `error:${turn.id}`, message: error.message });
+    if (state !== "completed") {
+      const held = turn.prompts.filter((prompt) => !prompt.delivered).map(({ clientMessageId, message }) => ({ clientMessageId, message }));
+      if (held.length) this.state.held = [...held, ...(this.state.held ?? [])];
+    }
     try {
       await this.save();
     } catch (saveError) {
@@ -568,6 +693,15 @@ class Session {
       this.record({ type: "error", id: `checkpoint:${turn.id}`, message: error.message });
     } finally {
       await this.publishReceipt(turn, state).catch(() => {});
+      if (state === "completed" && !turn.stop.signal.aborted && turn.prompts.some((prompt) => !prompt.delivered)) {
+        // A steer may arrive while finish() awaits. Re-enter the same turn instead of losing it.
+        turn.done = this.runTurn(turn).then(
+          (next) => this.finish(turn, next),
+          (nextError) => this.finish(turn, "failed", toError(nextError)),
+        );
+        return;
+      }
+      if (state === "completed") turn.prompts = [];
       this.turn = undefined;
       this.emit({ type: "session.turn", sessionId: this.id, turnId: turn.id, state, error });
     }
@@ -654,7 +788,7 @@ class Session {
     }
   }
 
-  private async run(turn: Turn, message: ReturnType<typeof parseMessage>): Promise<"completed" | "canceled"> {
+  private async run(turn: Turn): Promise<"completed" | "canceled"> {
     const signal = turn.stop.signal;
     const presets = await this.dependencies.getPresets();
     const preset = presets.find(({ id }) => id === this.modelId);
@@ -889,12 +1023,14 @@ class Session {
             message: `Cheapskate is using ${backend.label}${settings ? ` (${settings})` : ""}.`,
           });
         }
-        const prompt = existing ? message : {
-          ...message,
+        const batch = existing ? turn.prompts.filter((prompt) => !prompt.delivered) : [...turn.prompts];
+        const batchMessage = mergeMessages(batch.map(({ message }) => message));
+        const prompt = existing ? batchMessage : {
+          ...batchMessage,
           text: await prepareHandoff({
             timeline: ownerAgent.timeline, archive: this.state.handoff, recent: this.state.items,
-            current: turn.clientMessageId, latest: message.text, window: backend.contextWindowMaxTokens, signal,
-            attachmentTextBytes: message.attachments?.reduce((total, attachment) =>
+            isCurrent: this.isCurrentPrompt, latest: batchMessage.text, window: backend.contextWindowMaxTokens, signal,
+            attachmentTextBytes: batchMessage.attachments?.reduce((total, attachment) =>
               total + (attachment.type === "text" ? Buffer.byteLength(attachment.text) : 0), 0),
           }),
         };
@@ -936,13 +1072,20 @@ class Session {
           },
         };
         if (!signal.aborted) turn.activeBackend = active;
+        if (!signal.aborted) for (const entry of batch) entry.delivered = true;
         const outcome = signal.aborted ? { state: "canceled" as const } : await runBackend({
           agent, isCursor: backend.id === "cursor" || backend.family === "cursor",
           sessionId: this.id, turnId: turn.id, attemptId, message: prompt, signal,
           timeoutMs: backend.family === "codex" && backend.modelId === "gpt-6-luna" ? 180_000 : 60_000,
           emit: (event) => event.type === "timeline.item" ? this.record(event.item) : this.emit(event),
+          onSteer: (steer) => {
+            if (turn.activeBackend === active) {
+              turn.activeBackend.steer = steer;
+              if (steer) this.drainSteers(turn);
+            }
+          },
         }).finally(async () => {
-          turn.activeBackend = undefined;
+          if (turn.activeBackend === active) turn.activeBackend = undefined;
           // Let any admitted change settle before refreshing or routing to another worker.
           await active.pendingChange?.catch(() => {});
         });
@@ -971,6 +1114,8 @@ class Session {
             if (!outcome.usage && snapshotUsage) {
               this.emit({ type: "session.usage", sessionId: this.id, turnId: turn.id, usage: snapshotUsage });
             }
+            turn.prompts = turn.prompts.filter((prompt) => !prompt.delivered);
+            if (turn.prompts.length) return "completed";
             step(turn, backend.label, "answered");
             turn.receipt.answer = backend.label.slice(0, 240);
             turn.receipt.usage = outcome.usage ?? snapshotUsage;
