@@ -45,7 +45,9 @@ export function classifyFailure(
   const message = error.message.trim();
   if (/^invalid[ _-]request(?:_error)?\b/i.test(message)) return "terminal";
   const rateLimit = /^rate[ _-]limit[.!]?$/i.test(message)
-    || /\b(?:rate[ _-]limit(?:ed| exceeded| reached| hit)|too many requests)\b/i.test(message);
+    || /\b(?:rate[ _-]limit(?:ed| exceeded| reached| hit)|too many requests)\b/i.test(message)
+    || /\b429 error\b/i.test(message)
+    || /"status"\s*:\s*429\b/.test(error.diagnostic ?? "");
   const quota = /\b(?:insufficient[_ ]quota|(?:usage limit|quota) (?:exceeded|exhausted|reached))\b/i.test(message)
     || /\b(?:(?:exceeded|exhausted|reached) (?:your |the )?(?:usage limit|quota)|hit your (?:usage )?limit)\b/i.test(message);
   if (rateLimit || quota) return "limit";
