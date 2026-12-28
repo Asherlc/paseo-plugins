@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, realpath } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi, PaseoWorkspaceAgentCreateOptions, PaseoWorkspaceCreateOptions } from "@getpaseo/client";
 import type { PluginServerContext, PluginLaunchWrap } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import type { Candidate, Catalog, Launch, ProfileStore, RolePolicy, RunRequest, RunResult, Runner, SavedProfile } from "./contracts.ts";
@@ -126,12 +126,18 @@ export type RunnerOptions = { runRoot: string };
 type EvaluationAgent = Pick<ReturnType<PaseoApi["agents"]["ref"]>, "id" | "workspaceId" | "lastUsage" | "run" | "archive"> & {
   refresh(): Promise<unknown>;
 };
+export interface EvaluationWorkspace {
+  id: string;
+  projectId: string | null;
+  agents: { create(options: PaseoWorkspaceAgentCreateOptions): Promise<EvaluationAgent> };
+}
 export interface EvaluationRuntime {
   agents: {
-    create(options: Parameters<PaseoApi["agents"]["create"]>[0]): Promise<EvaluationAgent>;
     ref(id: string): EvaluationAgent;
   };
-  workspaces: Pick<PaseoApi["workspaces"], "archive">;
+  workspaces: Pick<PaseoApi["workspaces"], "archive"> & {
+    create(options: PaseoWorkspaceCreateOptions): Promise<EvaluationWorkspace>;
+  };
 }
 
 function alreadyExists(error: unknown) {
@@ -143,7 +149,7 @@ async function canonicalRunRoot(root: string) {
   return realpath(root);
 }
 
-async function prepareEvaluationDirectory(root: string, agentId: string, input: string) {
+async function pinEvaluationInput(root: string, agentId: string, input: string) {
   const runRoot = await canonicalRunRoot(root);
   const cwd = join(runRoot, agentId);
   try { await mkdir(cwd, { mode: 0o700 }); } catch (error) { if (!alreadyExists(error)) throw error; }
@@ -164,17 +170,16 @@ async function prepareEvaluationDirectory(root: string, agentId: string, input: 
         throw new Error("Existing evaluation input differs from the pinned fixture");
       }
     } finally { await existing.close(); }
-    return cwd;
+    return;
   }
   try { await inputFile.writeFile(input); } finally { await inputFile.close(); }
-  return cwd;
 }
 
 /** Fresh daemon sessions, durable job identity, no scoring files copied into workspaces. */
 export class PaseoToRunnerAdapter implements Runner {
   #paseo: EvaluationRuntime;
   #runRoot: string;
-  #active = new Map<string, EvaluationAgent>();
+  #active = new Map<string, EvaluationAgent | undefined>();
   constructor(paseo: EvaluationRuntime, options: RunnerOptions) {
     this.#paseo = paseo; this.#runRoot = resolve(options.runRoot);
   }
@@ -188,24 +193,32 @@ export class PaseoToRunnerAdapter implements Runner {
       const previous = this.#paseo.agents.ref(id);
       const observed = await previous.refresh();
       if (!observed) continue;
-      await this.#archive(previous);
+      await this.#archive(previous.workspaceId, previous);
     }
     const agentId = evaluationAgentId(request.jobId, request.attempt);
-    const cwd = await prepareEvaluationDirectory(this.#runRoot, agentId, request.fixture.input);
-    const agent = await this.#paseo.agents.create({
-      agentId, idempotencyKey: agentId, cwd, background: true,
-      title: `Profile evaluation ${identity.slice(0, 8)}`,
-      metadata: { [evaluationMarker]: true },
-      config: {
-        provider: `${request.launch.provider}/${request.launch.model}`,
-        modeId: request.launch.modeId, thinkingOptionId: request.launch.thinkingOptionId,
-        featureValues: request.launch.featureValues,
-        options: request.launch.options, systemPrompt: request.launch.systemPrompt,
-        toolPolicy: { preapproved: [] },
-      },
+    // Keep the pinned input in plugin storage. The agent receives it in the prompt,
+    // leaving the disposable workspace empty so normal archive needs no force.
+    await pinEvaluationInput(this.#runRoot, agentId, request.fixture.input);
+    // A bare cwd registers a permanent project, even for a background agent.
+    const workspace = await this.#paseo.workspaces.create({
+      source: { kind: "managed_directory" }, background: true,
     });
-    this.#active.set(agent.id, agent);
+    if (workspace.projectId !== null) throw new Error("Evaluation requires a projectless workspace");
+    this.#active.set(workspace.id, undefined);
     try {
+      const agent = await workspace.agents.create({
+        agentId, idempotencyKey: agentId, background: true,
+        title: `Profile evaluation ${identity.slice(0, 8)}`,
+        metadata: { [evaluationMarker]: true },
+        config: {
+          provider: `${request.launch.provider}/${request.launch.model}`,
+          modeId: request.launch.modeId, thinkingOptionId: request.launch.thinkingOptionId,
+          featureValues: request.launch.featureValues,
+          options: request.launch.options, systemPrompt: request.launch.systemPrompt,
+          toolPolicy: { preapproved: [] },
+        },
+      });
+      this.#active.set(workspace.id, agent);
       const outcome = await agent.run(request.fixture.input, { timeoutMs: request.timeoutMs });
       if (outcome.status !== "idle" || outcome.error) throw new Error(`Evaluation ${outcome.status}: ${outcome.error ?? "provider did not complete"}`);
       if (!outcome.lastMessage) throw new Error("Evaluation completed without an assistant finding document");
@@ -218,21 +231,20 @@ export class PaseoToRunnerAdapter implements Runner {
     } finally {
       // Archive closes the provider process, including timed-out turns. Never silently start
       // another attempt when cleanup failed: engine sees this attempt as failed.
-      await this.#archive(agent);
+      await this.#archive(workspace.id, this.#active.get(workspace.id));
     }
   }
-  async #archive(agent: EvaluationAgent) {
-    const workspaceId = agent.workspaceId;
-    try { await agent.archive(); } finally {
+  async #archive(workspaceId: string | null, agent?: EvaluationAgent) {
+    try { await agent?.archive(); } finally {
       if (workspaceId) {
         const result = await this.#paseo.workspaces.archive(workspaceId);
-        if (result.error) throw new Error(`Could not archive evaluation workspace: ${result.error}`);
+        if (result.error || !result.archivedAt) throw new Error(`Could not archive evaluation workspace: ${result.error ?? "archive blocked"}`);
       }
     }
-    this.#active.delete(agent.id);
+    if (workspaceId) this.#active.delete(workspaceId);
   }
   async close() {
-    const outcomes = await Promise.allSettled([...this.#active.values()].map(agent => this.#archive(agent)));
+    const outcomes = await Promise.allSettled([...this.#active].map(([id, agent]) => this.#archive(id, agent)));
     const failures = outcomes.flatMap(outcome => outcome.status === "rejected" ? [outcome.reason] : []);
     if (failures.length) throw new AggregateError(failures, "Could not close all evaluation sessions");
   }
@@ -253,7 +265,7 @@ export function evaluationSandboxProfile(protectedPaths: string[], daemonPort = 
   ].join("\n");
 }
 
-export function registerEvaluationIsolation(server: PluginServerContext, options: { protectedPaths: string[]; runRoot: string; daemonPort?: number }) {
+export function registerEvaluationIsolation(server: PluginServerContext, options: { protectedPaths: string[]; managedRoot: string; daemonPort?: number }) {
   const unhookPermission = server.addHook("agent.permission.before", async ({ agent, request }, { paseo }) => {
     if (agent.metadata[evaluationMarker] !== true) return;
     await paseo.agents.ref(agent.id).respondToPermission({ requestId: request.id, response: { behavior: "deny", message: "Unattended evaluation refuses permission requests." } });
@@ -262,11 +274,11 @@ export function registerEvaluationIsolation(server: PluginServerContext, options
     if (request.metadata[evaluationMarker] !== true) return;
     if (process.platform !== "darwin") throw new Error("Profile evaluation requires macOS sandbox-exec isolation on this host");
     const cwd = await realpath(request.cwd);
-    const runRoot = await canonicalRunRoot(options.runRoot);
-    if (!cwd.startsWith(runRoot + sep)) throw new Error("Evaluation directory is outside its isolated run root");
+    const managedRoot = await canonicalRunRoot(options.managedRoot);
+    if (!cwd.startsWith(managedRoot + sep)) throw new Error("Evaluation directory is outside the managed workspace root");
     const paths = await Promise.all(options.protectedPaths.map(path => realpath(path)));
     if (paths.some(path => cwd === path || cwd.startsWith(path + sep))) throw new Error("Evaluation workspace overlaps hidden scoring truth");
-    const profile = evaluationSandboxProfile(paths, options.daemonPort, { root: runRoot, cwd });
+    const profile = evaluationSandboxProfile(paths, options.daemonPort, { root: managedRoot, cwd });
     const wrap: PluginLaunchWrap = ["/usr/bin/sandbox-exec", "-p", profile];
     return { ...request, tools: [], mcpServers: {}, wrap };
   });

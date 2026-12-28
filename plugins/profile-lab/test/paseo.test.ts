@@ -102,27 +102,48 @@ import { mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { PaseoToRunnerAdapter, type EvaluationRuntime } from "../server/paseo.ts";
+import { PaseoToRunnerAdapter, type EvaluationRuntime, type EvaluationWorkspace } from "../server/paseo.ts";
 import type { RunRequest } from "../server/contracts.ts";
 
 async function runnerFixture(context: TestContext, status: "idle" | "timeout" | "error" = "idle", refreshError = false) {
   const root = await mkdtemp(join(tmpdir(), "profile-lab-adapter-test-"));
   context.after(() => rm(root, { recursive: true, force: true }));
-  let created: Parameters<EvaluationRuntime["agents"]["create"]>[0] | undefined;
+  const workspaceId = "wks_test";
+  let created: Parameters<EvaluationWorkspace["agents"]["create"]>[0] | undefined;
   let archived = 0;
   let workspaceArchived = 0;
   const agent = {
-    id: "8ae620fb-004b-89c1-8d05-e5f7db30d231", workspaceId: "isolated-workspace",
+    id: "8ae620fb-004b-89c1-8d05-e5f7db30d231", workspaceId,
     lastUsage: { totalCostUsd: 0.04, inputTokens: 100, outputTokens: 20 },
     async refresh() { if (refreshError) throw new Error("Connection outcome unknown"); return true; },
     async archive() { archived++; return { archivedAt: "2026-12-10" }; },
-    async run() { return { status, final: null, error: status === "error" ? "Quota exhausted" : null, lastMessage: "{\"findings\":[]}" }; },
+    async run(input: string) { assert.equal(input, runRequest.fixture.input); return { status, final: null, error: status === "error" ? "Quota exhausted" : null, lastMessage: "{\"findings\":[]}" }; },
+  };
+  const workspace: EvaluationWorkspace = {
+    id: workspaceId, projectId: null,
+    agents: { async create(options) {
+      z.uuid().parse(options.agentId);
+      assert.ok(!("cwd" in options));
+      created = options;
+      return agent;
+    } },
   };
   const runtime: EvaluationRuntime = {
-    agents: { async create(options) { z.uuid().parse(options.agentId); created = options; return agent; }, ref: () => agent },
-    workspaces: { async archive() { workspaceArchived++; return { requestId: "archive", workspaceId: "isolated-workspace", archivedAt: "2026-12-10", error: null }; } },
+    agents: { ref: () => agent },
+    workspaces: {
+      async create(options) {
+        assert.deepEqual(options.source, { kind: "managed_directory" });
+        assert.equal(options.background, true);
+        return workspace;
+      },
+      async archive(id) {
+        assert.equal(id, workspaceId);
+        workspaceArchived++;
+        return { requestId: "archive", workspaceId, archivedAt: "2026-12-10", error: null };
+      },
+    },
   };
-  return { root, runner: new PaseoToRunnerAdapter(runtime, { runRoot: root }), created: () => created, archived: () => archived, workspaceArchived: () => workspaceArchived };
+  return { root, runtime, workspace, runner: new PaseoToRunnerAdapter(runtime, { runRoot: root }), created: () => created, archived: () => archived, workspaceArchived: () => workspaceArchived };
 }
 const runRequest: RunRequest = { jobId: "fixture-matched-run", attempt: 1,
   launch: { provider: "claude", model: "sonnet", modeId: "plan", thinkingOptionId: "high", systemPrompt: "Review carefully", options: { fast_mode: false } },
@@ -132,13 +153,13 @@ test("production runner uses SDK-valid stable UUIDs and full launch, records usa
   const fixture = await runnerFixture(context);
   const result = await fixture.runner.run(runRequest);
   const created = fixture.created();
-  assert.ok(created);
+  assert.ok(created?.agentId);
   assert.equal(created.idempotencyKey, created.agentId);
   assert.equal(created.config.provider, "claude/sonnet");
   assert.equal(created.config.systemPrompt, runRequest.launch.systemPrompt);
   assert.deepEqual(created.config.options, runRequest.launch.options);
   assert.equal(created.background, true);
-  assert.equal(await readFile(join(created.cwd, "REVIEW_INPUT.md"), "utf8"), runRequest.fixture.input);
+  assert.equal(await readFile(join(fixture.root, created.agentId, "REVIEW_INPUT.md"), "utf8"), runRequest.fixture.input);
   assert.equal(result.inferenceCost, 0.04);
   assert.equal(result.inputTokens, 100);
   assert.equal(result.outputTokens, 20);
@@ -146,15 +167,46 @@ test("production runner uses SDK-valid stable UUIDs and full launch, records usa
   assert.equal(fixture.workspaceArchived(), 1);
   await fixture.runner.run(runRequest);
   assert.equal(fixture.created()?.agentId, created.agentId);
-  assert.equal(fixture.created()?.cwd, created.cwd);
+  assert.equal(fixture.workspaceArchived(), 2);
+});
+
+test("runner archives the managed workspace when agent creation fails", async context => {
+  const fixture = await runnerFixture(context);
+  fixture.workspace.agents.create = async () => { throw new Error("Provider unavailable"); };
+  await assert.rejects(fixture.runner.run(runRequest), /Provider unavailable/);
+  assert.equal(fixture.workspaceArchived(), 1);
+  await fixture.runner.close();
+  assert.equal(fixture.workspaceArchived(), 1);
+});
+
+test("runner reports blocked cleanup and retries without force on close", async context => {
+  const fixture = await runnerFixture(context);
+  const archive = fixture.runtime.workspaces.archive;
+  fixture.runtime.workspaces.archive = async (id, options) => {
+    assert.equal(id, fixture.workspace.id);
+    assert.equal(options, undefined);
+    return { requestId: "blocked", workspaceId: fixture.workspace.id, archivedAt: null, error: null };
+  };
+  await assert.rejects(fixture.runner.run(runRequest), /archive blocked/);
+  fixture.runtime.workspaces.archive = archive;
+  await fixture.runner.close();
+  assert.equal(fixture.workspaceArchived(), 1);
+});
+
+test("runner refuses to use or archive a project-owned workspace", async context => {
+  const fixture = await runnerFixture(context);
+  fixture.workspace.projectId = "prj_unrelated";
+  await assert.rejects(fixture.runner.run(runRequest), /projectless/);
+  assert.equal(fixture.created(), undefined);
+  assert.equal(fixture.workspaceArchived(), 0);
 });
 
 test("runner rejects symlink input and preserves the linked file", async context => {
   const fixture = await runnerFixture(context);
   await fixture.runner.run(runRequest);
   const created = fixture.created();
-  assert.ok(created);
-  const input = join(created.cwd, "REVIEW_INPUT.md");
+  assert.ok(created?.agentId);
+  const input = join(fixture.root, created.agentId, "REVIEW_INPUT.md");
   const unrelated = join(fixture.root, "test-fixture.txt");
   await writeFile(unrelated, "Unrelated fixture");
   await unlink(input);
@@ -162,6 +214,7 @@ test("runner rejects symlink input and preserves the linked file", async context
   await assert.rejects(fixture.runner.run(runRequest), { code: "ELOOP" });
   assert.equal(await readFile(unrelated, "utf8"), "Unrelated fixture");
   assert.equal(fixture.archived(), 1);
+  assert.equal(fixture.workspaceArchived(), 1);
 });
 
 for (const status of ["timeout", "error"] satisfies ("timeout" | "error")[]) {

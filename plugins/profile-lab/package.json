@@ -20,7 +20,7 @@
     "dry-run": "node --disable-warning=ExperimentalWarning server/cli.ts --dry-run"
   },
   "devDependencies": {
-    "@getpaseo/plugin": "0.19.1",
+    "@getpaseo/plugin": "0.22.4",
     "@types/node": "^22.0.0",
     "typescript": "^5.9.3"
   },
@@ -28,7 +28,7 @@
     "node": ">=22.18.0"
   },
   "dependencies": {
-    "@getpaseo/client": "0.19.1",
+    "@getpaseo/client": "0.22.4",
     "zod": "^4.4.3"
   }
 }

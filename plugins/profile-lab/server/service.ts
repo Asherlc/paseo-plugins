@@ -64,11 +64,12 @@ export class EvaluationService {
     const caseScorers = new Map([...benchmarks, local].flatMap(benchmark =>
       benchmark.suites.flatMap(suite => suite.cases.map(fixture => [fixture.id, benchmark.scorer] satisfies [string, typeof benchmark.scorer]))));
     const daemonHome = process.env.PASEO_HOME || join(homedir(), ".paseo");
-    const protectedPaths = [stateRoot, configurationPath, join(daemonHome, "config.json"), join(daemonHome, "daemon-keypair.json"), join(daemonHome, "runtime"), ...configuration.protectedPaths.map(path => resolve(this.#root, path)), ...await Promise.all(sources.map(async source => dirname(await realpath(source.path)))), ...benchmarks.flatMap(benchmark => benchmark.protectedPaths)];
-    const removeIsolation = registerEvaluationIsolation(this.#server, { protectedPaths, runRoot, daemonPort: Number(new URL(configuration.endpoint).port || 80) });
+    const managedRoot = join(daemonHome, "workspaces");
+    const protectedPaths = [runRoot, stateRoot, configurationPath, join(daemonHome, "config.json"), join(daemonHome, "daemon-keypair.json"), join(daemonHome, "runtime"), ...configuration.protectedPaths.map(path => resolve(this.#root, path)), ...await Promise.all(sources.map(async source => dirname(await realpath(source.path)))), ...benchmarks.flatMap(benchmark => benchmark.protectedPaths)];
+    const removeIsolation = registerEvaluationIsolation(this.#server, { protectedPaths, managedRoot, daemonPort: Number(new URL(configuration.endpoint).port || 80) });
     const password = configuration.passwordEnv ? process.env[configuration.passwordEnv] : undefined;
     if (configuration.passwordEnv && !password) { removeIsolation(); throw new Error("Configured daemon password environment variable is missing"); }
-    const client = createPaseoClient({ url: configuration.endpoint, password, connectTimeoutMs: 10_000 });
+    const client = createPaseoClient({ url: configuration.endpoint, password, capabilities: { projectless_workspaces: true }, connectTimeoutMs: 10_000 });
     const runner = new PaseoToRunnerAdapter(client, { runRoot });
     let engine: EvaluationEngine | undefined;
     try {

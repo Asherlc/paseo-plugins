@@ -3,7 +3,7 @@
   "name": "Profile Lab",
   "description": "Continuously evaluate challengers and automatically promote eligible saved profiles.",
   "requirements": {
-    "paseo": ">=0.19.1"
+    "paseo": ">=0.22.4"
   },
   "build": [
     [
