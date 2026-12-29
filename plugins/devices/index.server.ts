@@ -22,6 +22,7 @@ import { stopImageHelper } from "./server/images";
 import * as ios from "./server/ios";
 import { openPreview as startPreview, previewsFor, previewStatusDevice } from "./server/previews";
 import { servePicker, type Picker } from "./server/picker";
+import { XcodeFirstLaunchError } from "./server/xcode";
 import {
   addAssignment,
   agentToolsAllowed,
@@ -101,6 +102,10 @@ async function listPlatform(
   try {
     return { platform, devices: await load() };
   } catch (error) {
+    if (error instanceof XcodeFirstLaunchError) {
+      availability = null;
+      return { platform: { available: false, reason: error.message }, devices: [] };
+    }
     return {
       platform: { available: false, reason: `Couldn't list devices: ${message(error)}` },
       devices: [],

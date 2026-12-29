@@ -1,12 +1,16 @@
 import { execFile } from "node:child_process";
 
+export type RunError = Error & { code?: number | string | null };
+
 /** Runs a binary without a shell; rejects with the tail of stderr. */
 export function run(cmd: string, args: string[], timeoutMs = 15_000): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(cmd, args, { timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (!error) return resolve(stdout);
       const detail = (stderr || error.message).trim().split("\n").slice(-2).join(" ");
-      reject(new Error(detail || `${cmd} failed`));
+      const err: RunError = new Error(detail || `${cmd} failed`);
+      err.code = error.code;
+      reject(err);
     });
   });
 }

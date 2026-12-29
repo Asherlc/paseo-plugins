@@ -9,6 +9,7 @@ import {
 } from "../shared/previews";
 import { run } from "./exec";
 import { agentToolsAllowed, holderOf, isInside, STATE_DIR, targetOf } from "./state";
+import { xcodeGuard } from "./xcode";
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -127,6 +128,7 @@ const derivedData = (workspaceId: string) =>
   path.join(STATE_DIR, "derived-data", workspaceId.replace(/[^A-Za-z0-9_-]/g, "_"));
 
 const defaultBuild: PreviewBuild = async (catalog, request) => {
+  await xcodeGuard.ensureReady();
   const udid = request.deviceId.slice(4);
   const project = path.resolve(request.directory, catalog.project);
   const args = [
@@ -154,10 +156,12 @@ const defaultBuild: PreviewBuild = async (catalog, request) => {
 };
 
 const defaultInstall: PreviewInstall = async (plan) => {
+  await xcodeGuard.ensureReady();
   await run("xcrun", ["simctl", "install", plan.udid, plan.appPath]);
 };
 
 const defaultLaunch: PreviewLaunch = async (plan) => {
+  await xcodeGuard.ensureReady();
   // --terminate-running-process restarts the app so a different --paseo-preview id takes effect
   await run("xcrun", [
     "simctl",
