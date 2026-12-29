@@ -92,10 +92,6 @@ export function closestMode(
 const performanceOptions = new Set(["fast", "fast_mode", "service_tier"]);
 const permissionOptions = new Set(["auto_accept", "permission"]);
 
-export function isOpenCodeBuildMode(mode: string | undefined): boolean {
-  return mode === "build" || mode === "free-build";
-}
-
 export function fallbackOptions(
   source: ModeCatalog,
   destination: ModeCatalog,
@@ -115,7 +111,7 @@ export function fallbackOptions(
     // A cross-provider read-only mapping cannot rely on workspace permission defaults.
     const ranks = Object.hasOwn(permissionRanks, source.family) ? permissionRanks[source.family] : undefined;
     const sourceRank = sourceMode && ranks && Object.hasOwn(ranks, sourceMode) ? ranks[sourceMode] : undefined;
-    const unrestricted = sourceRank === 4 && isOpenCodeBuildMode(mode);
+    const unrestricted = sourceRank === 4 && mode === "build";
     const autoAccept = unrestricted && options.auto_accept !== false;
     return { auto_accept: autoAccept, permission: mode === "plan" ? "deny" : "ask" };
   }
@@ -158,7 +154,7 @@ export function resolveBackendPermissions(
   if (
     (source.id === "cursor" || source.family === "cursor") &&
     destination.family === "opencode" &&
-    isOpenCodeBuildMode(destinationMode) &&
+    destinationMode === "build" &&
     destination.controls.some((control) => control.type === "toggle" && control.key === "auto_accept") &&
     typeof options.auto_accept === "boolean"
   ) {
